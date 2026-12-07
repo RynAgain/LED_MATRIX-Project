@@ -13,7 +13,8 @@ Month scenes:
   MAR drifting shamrocks        SEP trees with falling leaves
   APR rain + tulip              OCT jack-o'-lantern, moon and bats
   MAY blooming flowers          NOV strutting turkey
-  JUN sun over ocean waves      DEC pine tree, star and snow
+  JUN sun over ocean waves      DEC snow drifts pile up while a
+                                    snowman builds itself
 """
 
 import calendar as _cal
@@ -96,9 +97,8 @@ class MonthScene:
             self.particles = [[random.uniform(0, WIDTH), random.uniform(0, BAND_H),
                                random.uniform(0.15, 0.4), random.uniform(0, 6.28),
                                random.randint(0, 2)] for _ in range(10)]
-        elif m == 12:  # snowflakes (gentler than Jan)
-            self.particles = [[random.uniform(0, WIDTH), random.uniform(0, BAND_H),
-                               random.uniform(0.15, 0.35)] for _ in range(10)]
+        elif m == 12:
+            self.december = DecemberScene()
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -383,37 +383,340 @@ class MonthScene:
             self._pt(d, random.randint(2, WIDTH - 3), ground, (100, 80, 40))
         random.seed()
 
-    # -- December: pine tree, star and snow ------------------------------------------------------------
+    # -- December: snow piles up while a snowman builds itself -----------------------------------
     def _m12(self, d):
-        yo = BAND_Y
-        ground = yo + BAND_H - 1
-        tx = 32
-        for row in range(10):                              # tree (triangle)
-            half = 1 + row // 2
-            ty = ground - 11 + row
-            for dx in range(-half, half + 1):
-                self._pt(d, tx + dx, ty, (20, 130, 50))
-        self._pt(d, tx, ground, (110, 70, 30))
-        self._pt(d, tx, ground - 1, (110, 70, 30))
-        # ornaments (twinkle)
-        random.seed(12)
-        orns = [(tx + random.randint(-3, 3), ground - 10 + random.randint(2, 9),
-                 random.choice([(255, 60, 60), (80, 140, 255), (255, 220, 80)]))
-                for _ in range(5)]
-        random.seed()
-        for i, (ox, oy, oc) in enumerate(orns):
-            if (self.tick // 6 + i) % 3:
-                self._pt(d, ox, oy, oc)
-        # star
-        glow = int(200 + 55 * math.sin(self.tick * 0.2))
-        self._pt(d, tx, ground - 12, (glow, glow, 60))
-        self._pt(d, tx - 1, ground - 12, (glow // 2, glow // 2, 30))
-        self._pt(d, tx + 1, ground - 12, (glow // 2, glow // 2, 30))
-        for f in self.particles:
+        self.december.update()
+        self.december.draw(d)
+
+
+def _lerp(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _ease_out(t):
+    t = min(1.0, max(0.0, t))
+    return 1 - (1 - t) ** 3
+
+
+class DecemberScene:
+    """Snowy night: flakes pile into drifts while a snowman builds itself.
+
+    Coordinates are band-local (0..BAND_H-1); ``draw`` offsets by BAND_Y.
+    State advances only in ``update`` so the timeline can be tested headlessly.
+    """
+
+    GROUND = BAND_H - 1
+    MAX_DEPTH = 6.0
+    PACKED_DEPTH = 2.0      # snow kept shallow where the snowman stands
+    REPOSE = 0.45           # max height step between neighbouring columns
+    SNOWMAN_X = 49
+    TREE_X = 12
+    BASE_R, MID_R, HEAD_R = 5.0, 3.6, 2.7
+    BASE_CY, MID_CY, HEAD_CY = 19.0, 12.0, 7.5
+
+    # Timeline in ticks (~10 FPS; one calendar rotation is ~600 ticks)
+    T_BASE = 60             # bottom ball starts rolling in
+    T_MID = 150             # middle ball rolls in
+    T_LIFT = 215            # middle ball is lifted onto the base
+    T_HEAD = 240            # head drops on
+    T_DETAIL = 270          # face, buttons, arms, scarf, hat appear in turn
+    DETAIL_STEP = 14
+    ROLL_TICKS = 70
+    LIFT_TICKS = 22
+    DROP_TICKS = 22
+    DETAILS = ("eyes", "nose", "smile", "buttons", "arms", "scarf", "hat")
+    T_DONE = T_DETAIL + DETAIL_STEP * len(DETAILS)
+
+    SNOW = (232, 238, 255)
+    SNOW_SHADE = (150, 165, 205)
+    SNOW_DEEP = (105, 120, 170)
+    COAL = (20, 20, 32)
+
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        self.tick = 0
+        self.depth = [0.0] * WIDTH
+        self.flakes = [self._new_flake(spawn_anywhere=True) for _ in range(42)]
+        self.far = [[self.rng.uniform(0, WIDTH), self.rng.uniform(0, BAND_H),
+                     self.rng.uniform(0.08, 0.16)] for _ in range(18)]
+        r = random.Random(1225)
+        self.stars = [(r.randint(0, WIDTH - 1), r.randint(0, 9), r.uniform(0, 6.28))
+                      for _ in range(14)]
+        self.sparkles = []
+
+    # -- state ---------------------------------------------------------------
+    def _new_flake(self, spawn_anywhere=False):
+        y = self.rng.uniform(-BAND_H, self.GROUND) if spawn_anywhere else self.rng.uniform(-4, 0)
+        big = self.rng.random() < 0.12
+        return [self.rng.uniform(-4, WIDTH + 4), y, self.rng.uniform(0.28, 0.5),
+                self.rng.uniform(0, 6.28), big]
+
+    def wind(self):
+        return math.sin(self.tick * 0.013) * 0.22 + math.sin(self.tick * 0.051) * 0.08
+
+    def surface(self, x):
+        return self.GROUND + 1 - self.depth[int(x) % WIDTH]
+
+    def _deposit(self, x, amount):
+        for dx, share in ((-2, 0.1), (-1, 0.2), (0, 0.4), (1, 0.2), (2, 0.1)):
+            c = x + dx
+            if 0 <= c < WIDTH:
+                self.depth[c] = min(self.cap(c), self.depth[c] + amount * share)
+
+    def cap(self, x):
+        if self.tick >= self.T_BASE + self.ROLL_TICKS and abs(x - self.SNOWMAN_X) <= self.BASE_R:
+            return self.PACKED_DEPTH
+        return self.MAX_DEPTH
+
+    def _settle(self):
+        for x in list(range(WIDTH - 1)) + list(range(WIDTH - 2, -1, -1)):
+            diff = self.depth[x] - self.depth[x + 1]
+            if abs(diff) > self.REPOSE:
+                move = (abs(diff) - self.REPOSE) * 0.5
+                if diff > 0:
+                    move = min(move, self.cap(x + 1) - self.depth[x + 1])
+                    self.depth[x] -= max(0.0, move)
+                    self.depth[x + 1] += max(0.0, move)
+                else:
+                    move = min(move, self.cap(x) - self.depth[x])
+                    self.depth[x] += max(0.0, move)
+                    self.depth[x + 1] -= max(0.0, move)
+
+    def _carve(self, cx, r):
+        for x in range(int(cx - r), int(cx + r) + 1):
+            if 0 <= x < WIDTH:
+                self.depth[x] = max(0.0, self.depth[x] - 0.06)
+
+    def update(self):
+        self.tick += 1
+        w = self.wind()
+        for f in self.flakes:
             f[1] += f[2]
-            if f[1] > BAND_H:
-                f[0], f[1] = random.uniform(0, WIDTH), 0
-            self._pt(d, f[0], yo + f[1], (220, 225, 240))
+            f[0] += w + math.sin(self.tick * 0.07 + f[3]) * 0.18
+            col = int(f[0])
+            if 0 <= col < WIDTH and f[1] >= self.surface(col) - 1:
+                self._deposit(col, 1.1 if f[4] else 0.75)
+                if self.rng.random() < 0.15:
+                    self.sparkles.append([col, 6])
+                f[:] = self._new_flake()
+            elif f[1] > BAND_H or not -6 <= f[0] <= WIDTH + 6:
+                f[:] = self._new_flake()
+        for p in self.far:
+            p[1] += p[2]
+            p[0] += w * 0.4
+            if p[1] > BAND_H:
+                p[0], p[1] = self.rng.uniform(0, WIDTH), 0
+        self._settle()
+        for x in range(WIDTH):
+            self.depth[x] = min(self.depth[x], self.cap(x))
+        for ball in (self.base_ball(), self.mid_ball()):
+            if ball and ball[3]:
+                self._carve(ball[0], ball[2])
+        self.sparkles = [[x, t - 1] for x, t in self.sparkles if t > 1]
+
+    # -- snowman timeline ------------------------------------------------------
+    def _roll(self, start, stop_x, r_final):
+        """(cx, cy, r, rolling) for a ball rolling in from the right edge."""
+        t = self.tick - start
+        if t < 0:
+            return None
+        p = _ease_out(t / self.ROLL_TICKS)
+        r = 1.2 + (r_final - 1.2) * p
+        cx = WIDTH + 2 + (stop_x - WIDTH - 2) * p
+        return cx, self.GROUND - r + 0.5, r, t < self.ROLL_TICKS
+
+    def base_ball(self):
+        ball = self._roll(self.T_BASE, self.SNOWMAN_X, self.BASE_R)
+        if ball and not ball[3]:
+            return self.SNOWMAN_X, self.BASE_CY, self.BASE_R, False
+        return ball
+
+    def mid_ball(self):
+        side_x = self.SNOWMAN_X + self.BASE_R + self.MID_R + 1
+        ball = self._roll(self.T_MID, side_x, self.MID_R)
+        if ball is None or self.tick < self.T_LIFT:
+            return ball
+        p = min(1.0, (self.tick - self.T_LIFT) / self.LIFT_TICKS)
+        smooth = p * p * (3 - 2 * p)
+        cx = side_x + (self.SNOWMAN_X - side_x) * smooth
+        cy = ball[1] + (self.MID_CY - ball[1]) * smooth - math.sin(p * math.pi) * 5
+        return cx, cy, self.MID_R, False
+
+    def head_ball(self):
+        t = self.tick - self.T_HEAD
+        if t < 0:
+            return None
+        p = min(1.0, t / self.DROP_TICKS)
+        cy = -4 + (self.HEAD_CY + 4) * p * p
+        if p >= 1.0:
+            cy -= abs(math.sin((t - self.DROP_TICKS) * 0.5)) * 1.5 * max(0, 1 - (t - self.DROP_TICKS) / 12)
+        return self.SNOWMAN_X, cy, self.HEAD_R
+
+    def details_shown(self):
+        n = max(0, (self.tick - self.T_DETAIL) // self.DETAIL_STEP + 1)
+        return self.DETAILS[:min(n, len(self.DETAILS))]
+
+    def snowman_complete(self):
+        return self.tick >= self.T_DONE
+
+    # -- drawing -----------------------------------------------------------------
+    @staticmethod
+    def _pt(d, x, y, color):
+        x, y = int(round(x)), int(round(y))
+        if 0 <= x < WIDTH and 0 <= y < BAND_H:
+            d.point((x, BAND_Y + y), fill=color)
+
+    def _line(self, d, x0, y0, x1, y1, color):
+        steps = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+        for i in range(steps + 1):
+            t = i / steps
+            self._pt(d, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, color)
+
+    def _ball(self, d, cx, cy, r, spin=None):
+        for dy in range(-int(r) - 1, int(r) + 2):
+            for dx in range(-int(r) - 1, int(r) + 2):
+                px, py = round(cx) + dx, round(cy) + dy
+                ox, oy = px - cx, py - cy
+                if ox * ox + oy * oy > r * r:
+                    continue
+                light = 0.5 + 0.5 * max(-1.0, min(1.0, (-ox * 0.6 - oy * 0.8) / max(r, 1)))
+                self._pt(d, px, py, _lerp(self.SNOW_SHADE, self.SNOW, light))
+        if spin is not None and r >= 2:
+            for a in (spin, spin + math.pi):
+                self._pt(d, cx + (r - 1) * math.cos(a), cy + (r - 1) * math.sin(a), self.SNOW_DEEP)
+
+    def _sky(self, d):
+        for y in range(BAND_H):
+            c = _lerp((2, 4, 20), (14, 18, 46), y / (BAND_H - 1))
+            d.line([(0, BAND_Y + y), (WIDTH - 1, BAND_Y + y)], fill=c)
+        for sx, sy, ph in self.stars:
+            b = 0.35 + 0.65 * max(0.0, math.sin(self.tick * 0.08 + ph))
+            self._pt(d, sx, sy, _lerp((14, 18, 40), (200, 210, 255), b))
+        mx, my = 32, 4
+        for dy in range(-3, 4):
+            for dx in range(-3, 4):
+                if dx * dx + dy * dy <= 9 and (dx - 1.4) ** 2 + (dy + 0.6) ** 2 > 5.5:
+                    self._pt(d, mx + dx, my + dy, (235, 232, 200))
+
+    def _tree(self, d):
+        tx = self.TREE_X
+        cover = min(1.0, self.tick / 320.0)
+        for top, rows, base_half in ((4, 6, 4), (8, 7, 6), (13, 8, 8)):
+            for row in range(rows):
+                y = top + row
+                half = 1 + (base_half - 1) * row / (rows - 1)
+                for dx in range(-int(half), int(half) + 1):
+                    shade = (20, 95, 45) if dx < 0 else (34, 140, 62)
+                    if (dx + y) % 3 == 0:
+                        shade = (14, 70, 35)
+                    self._pt(d, tx + dx, y, shade)
+                    edge = abs(dx) >= int(half) - 1 or row == 0
+                    if edge and ((dx * 7 + y * 13) % 10) / 10.0 < cover * 0.8:
+                        self._pt(d, tx + dx, y - (1 if row == 0 else 0), self.SNOW)
+        for y in range(21, BAND_H):
+            for dx in (-1, 0, 1):
+                self._pt(d, tx + dx, y, (95, 60, 30) if dx else (120, 78, 38))
+        palette = [(255, 60, 60), (255, 210, 70), (80, 150, 255), (90, 255, 120)]
+        lights = [(-2, 7), (2, 6), (-3, 11), (1, 12), (4, 13), (-5, 17), (-1, 18), (3, 17), (6, 19)]
+        for i, (lx, ly) in enumerate(lights):
+            c = palette[(i + self.tick // 5) % len(palette)]
+            if (i * 3 + self.tick // 3) % 7:
+                self._pt(d, tx + lx, ly, c)
+        glow = int(190 + 65 * math.sin(self.tick * 0.2))
+        star = (glow, glow, 70)
+        for dx, dy in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)):
+            self._pt(d, tx + dx, 2 + dy, star if (dx, dy) == (0, 0) else (glow // 2, glow // 2, 40))
+
+    def _snowman(self, d):
+        base, mid, head = self.base_ball(), self.mid_ball(), self.head_ball()
+        shown = self.details_shown()
+        sx = self.SNOWMAN_X
+        arm_y = self.MID_CY
+        if "arms" in shown:
+            wave = math.sin(self.tick * 0.25) * 2.5 if (self.tick // 40) % 3 == 0 else 0
+            self._line(d, sx - 3, arm_y, sx - 8, arm_y - 4, (110, 70, 35))
+            self._pt(d, sx - 9, arm_y - 5, (110, 70, 35))
+            self._pt(d, sx - 8, arm_y - 6, (110, 70, 35))
+            ex, ey = sx + 8, arm_y - 4 + wave
+            self._line(d, sx + 3, arm_y, ex, ey, (110, 70, 35))
+            self._pt(d, ex + 1, ey - 1, (110, 70, 35))
+            self._pt(d, ex, ey - 2, (110, 70, 35))
+        for ball in (base, mid):
+            if ball:
+                cx, cy, r, rolling = ball
+                spin = -(WIDTH + 2 - cx) / max(r, 1) if rolling else None
+                self._ball(d, cx, cy, r, spin)
+        if head:
+            self._ball(d, head[0], head[1], head[2])
+        hy = round(head[1]) if head else 0
+        if "eyes" in shown:
+            self._pt(d, sx - 1, hy - 1, self.COAL)
+            self._pt(d, sx + 1, hy - 1, self.COAL)
+        if "nose" in shown:
+            for i, c in enumerate(((255, 150, 20), (235, 115, 10), (200, 85, 5))):
+                self._pt(d, sx + i, hy, c)
+        if "smile" in shown:
+            for dx, dy in ((-2, 1), (-1, 2), (0, 2), (1, 2), (2, 1)):
+                self._pt(d, sx + dx, hy + dy, self.COAL)
+        if "buttons" in shown:
+            for by in (self.MID_CY + 1, self.BASE_CY - 2, self.BASE_CY + 1):
+                self._pt(d, sx, by, self.COAL)
+        if "scarf" in shown:
+            red, white = (210, 35, 45), (240, 230, 230)
+            ny = round(self.HEAD_CY + self.HEAD_R)
+            for dx in range(-3, 4):
+                self._pt(d, sx + dx, ny, red if dx % 2 else white)
+            flutter = 1 if math.sin(self.tick * 0.3) > 0 else 0
+            self._pt(d, sx + 2, ny + 1, red)
+            self._pt(d, sx + 2 + flutter, ny + 2, white)
+            self._pt(d, sx + 3 + flutter, ny + 3, red)
+        if "hat" in shown:
+            t = self.tick - (self.T_DETAIL + self.DETAIL_STEP * self.DETAILS.index("hat"))
+            drop = max(0, 6 - t)
+            brim = round(self.HEAD_CY - self.HEAD_R) - drop
+            hat, rim = (50, 50, 66), (95, 95, 120)
+            for dx in range(-3, 4):
+                self._pt(d, sx + dx, brim, rim)
+            for y in range(brim - 4, brim):
+                for dx in range(-2, 3):
+                    self._pt(d, sx + dx, y, (175, 30, 40) if y == brim - 1 else hat)
+            for dx in range(-2, 3):
+                self._pt(d, sx + dx, brim - 4, rim)
+            settled = min(5, max(0, (t - 20) // 25))
+            for dx in (0, -1, 1, -2, 2)[:settled]:
+                self._pt(d, sx + dx, brim - 5, self.SNOW)
+
+    def _pile(self, d):
+        for x in range(WIDTH):
+            h = self.depth[x]
+            full, frac = int(h), h - int(h)
+            self._pt(d, x, self.GROUND, (28, 28, 44))
+            for i in range(full):
+                below_top = full - 1 - i
+                if below_top == 0:
+                    c = self.SNOW
+                else:
+                    c = _lerp(self.SNOW_SHADE, self.SNOW_DEEP, min(1.0, (below_top - 1) / 3.0))
+                self._pt(d, x, self.GROUND - i, c)
+            if frac > 0.1:
+                self._pt(d, x, self.GROUND - full, _lerp((14, 18, 46), self.SNOW, frac))
+        for x, t in self.sparkles:
+            self._pt(d, x, self.surface(x) - 0.5, (255, 255, 255))
+
+    def draw(self, d):
+        self._sky(d)
+        for p in self.far:
+            self._pt(d, p[0] % WIDTH, p[1], (70, 78, 110))
+        self._tree(d)
+        self._snowman(d)
+        self._pile(d)
+        for f in self.flakes:
+            c = (225, 232, 250)
+            self._pt(d, f[0], f[1], c)
+            if f[4]:
+                dim = (120, 128, 160)
+                for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    self._pt(d, f[0] + dx, f[1] + dy, dim)
 
 
 def _draw_grid(draw, now, accent, tick):
