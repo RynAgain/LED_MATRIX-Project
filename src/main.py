@@ -265,7 +265,8 @@ def load_config():
 
 
 def _sync_sequence_with_registry(config, config_path):
-    """Append registry features missing from the carousel sequence.
+    """Append registry features missing from the carousel sequence, and drop
+    entries for features that no longer exist.
 
     The updater deliberately preserves the device's local ``config.json``
     across ``git reset --hard`` (feature toggles must survive updates), so
@@ -276,6 +277,11 @@ def _sync_sequence_with_registry(config, config_path):
 
     New entries default to enabled so a fresh feature appears in rotation
     after an update; the toggle screen can switch it off as usual.
+
+    Removed features are dropped so they stop failing as "Unknown feature"
+    every cycle. Only well-formed entries with an unregistered name are
+    removed, and never if that would leave nothing enabled: boot exits when
+    no feature is enabled, and systemd would restart it into the same exit.
     """
     try:
         from src.feature_registry import FEATURE_MODULES
@@ -286,20 +292,40 @@ def _sync_sequence_with_registry(config, config_path):
                  if isinstance(item, dict)}
         missing = [name for name in sorted(FEATURE_MODULES)
                    if name not in known]
-        if not missing:
+        if missing:
+            from src.app_state import PLAYABLE_GAMES
+            for name in missing:
+                sequence.append({
+                    "name": name,
+                    "type": "game" if name in PLAYABLE_GAMES else "effect",
+                    "enabled": True,
+                })
+            logger.info("Added %d new feature(s) to the carousel sequence: %s",
+                        len(missing), ", ".join(missing))
+
+        def stale(item):
+            return (isinstance(item, dict) and isinstance(item.get("name"), str)
+                    and item["name"] not in FEATURE_MODULES)
+
+        removed = [item["name"] for item in sequence if stale(item)]
+        if removed:
+            kept = [item for item in sequence if not stale(item)]
+            if any(isinstance(item, dict) and item.get("enabled", False) for item in kept):
+                sequence[:] = kept
+                logger.info("Removed %d retired feature(s) from the carousel sequence: %s",
+                            len(removed), ", ".join(removed))
+            else:
+                logger.warning("Kept retired feature(s) %s: removing them would leave "
+                               "no feature enabled", ", ".join(removed))
+                removed = []
+
+        if not missing and not removed:
             return
-        from src.app_state import PLAYABLE_GAMES
-        for name in missing:
-            sequence.append({
-                "name": name,
-                "type": "game" if name in PLAYABLE_GAMES else "effect",
-                "enabled": True,
-            })
-        logger.info("Added %d new feature(s) to the carousel sequence: %s",
-                    len(missing), ", ".join(missing))
         tmp_path = config_path + ".tmp"
         with open(tmp_path, "w") as f:
             json.dump(config, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, config_path)
     except Exception:
         # Config sync is a convenience; never let it break boot.
