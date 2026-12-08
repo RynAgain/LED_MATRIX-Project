@@ -13,6 +13,7 @@ A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles t
 | Snake | Third-person 3D chase camera, AI demo or gamepad; tap left/right to turn, release to rearm |
 | Pong | AI vs AI with increasing difficulty |
 | Breakout | Autonomous brick-breaking with AI paddle |
+| Pinball | Scrolling 64x192 table: bumpers, slings, drop targets, lock and 3-ball multiball, kickback, tilt; self-playing autopilot or flippers on the gamepad |
 | Billiards | 8-ball between two AI players: full rack, fouls and ball in hand, shot planning, match score |
 | Galaga | Classic arcade-style space shooter |
 | Space Invaders | Retro alien invasion game |
