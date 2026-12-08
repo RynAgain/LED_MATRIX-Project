@@ -49,7 +49,6 @@ def test_registry_and_menu(tmp_path):
     from src.main import _sync_sequence_with_registry
     from src.menu.menu_data import build_demos_menu, build_lock_menu
 
-    assert importlib.import_module(FEATURE_MODULES["zelda_quest"]).run is zelda_quest.run
     assert importlib.import_module(FEATURE_MODULES["zelda_woods"]).run is woods.run
     assert any(i.payload == "zelda_woods" and i.label == "ZELDA WOODS" for i in build_demos_menu().items)
     assert any(i.payload == "zelda_woods" and i.label == "ZELDA WOODS" for i in build_lock_menu().items)

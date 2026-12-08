@@ -1,6 +1,6 @@
 # LED Matrix Project
 
-A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles through 36 display features -- games, visualizations, info displays, and video playback. Auto-updates from GitHub, connects to WiFi, and runs unattended from boot. Control is via a USB gamepad and an on-matrix menu.
+A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles through 35 display features -- games, visualizations, info displays, and video playback. Auto-updates from GitHub, connects to WiFi, and runs unattended from boot. Control is via a USB gamepad and an on-matrix menu.
 
 ---
 
@@ -20,11 +20,9 @@ A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles t
 | Tanks | Tank battle simulation |
 | Tetris | AI-driven falling blocks with line clears |
 | Star Fox | Self-playing Corneria mission: wingmate fly-in, formations, rings, boss fight, victory flyout; also controller-playable |
-| Zelda Quest | Self-playing forest and temple adventure with sword combat, a key chest, and a guardian |
+| Zelda Woods | Self-playing forest adventure with village errands, puzzles, sword combat and guardians; progress saves between slots |
 
-**Zelda Quest** runs entirely on its own. Select **Demos > ZELDA QUEST**, or leave it enabled in the carousel. The hero explores the forest, collects a key, unlocks the temple, defeats its guardian, and restarts after victory or defeat until the configured demo duration ends. No controller input or external game assets are required.
-
-**Zelda Woods (work in progress)** is the longer forest adventure under **Demos > ZELDA WOODS** and **Lock Demo > ZELDA WOODS**. The current slice contains 5m57s of normal-speed adventuring: village errands, Lost Woods, Brook Crossing, a Sawmill log puzzle, Watchwood light routing, a stone/sluice shrine, guardian and treant encounters, and a return-home resolution. It is not yet the planned 20-minute first chapter. Progress saves between normal carousel slots and restarts; Lock Demo continues through the slice and repeats after its ending. The original ZELDA QUEST short demo remains available. The new entry joins the carousel through the existing registry sync; no local display settings need replacing.
+**Zelda Woods (work in progress)** is a self-playing forest adventure under **Demos > ZELDA WOODS** and **Lock Demo > ZELDA WOODS**. The current slice contains 5m57s of normal-speed adventuring: village errands, Lost Woods, Brook Crossing, a Sawmill log puzzle, Watchwood light routing, a stone/sluice shrine, guardian and treant encounters, and a return-home resolution. It is not yet the planned 20-minute first chapter. Progress saves between normal carousel slots and restarts; Lock Demo continues through the slice and repeats after its ending. The new entry joins the carousel through the existing registry sync; no local display settings need replacing.
 
 ### Visual Effects
 | Feature | Description |

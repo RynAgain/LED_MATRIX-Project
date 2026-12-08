@@ -1,4 +1,4 @@
-"""Zelda-inspired, self-playing adventure for the demo carousel."""
+"""Engine for the self-playing Zelda Woods adventure (see woods.py)."""
 
 import time
 
@@ -6,14 +6,8 @@ from src.display._shared import interruptible_sleep, should_stop
 from .game import QuestGame, WIDTH, HEIGHT
 from .render import Renderer
 
-__all__ = ["run", "QuestGame", "Renderer", "WIDTH", "HEIGHT"]
+__all__ = ["run_session", "QuestGame", "Renderer", "WIDTH", "HEIGHT"]
 FRAME_INTERVAL = 1 / 30
-
-
-def run(matrix, duration=60):
-    game = QuestGame()
-    renderer = Renderer()
-    run_session(matrix, duration, game, renderer)
 
 
 def run_session(matrix, duration, game, renderer, on_frame=None):

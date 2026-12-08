@@ -1,7 +1,5 @@
-"""Autonomous progression, rendering, and carousel lifecycle contracts."""
+"""QuestGame engine (base of Zelda Woods): progression, rendering, run_session."""
 
-import importlib
-import json
 import random
 from unittest.mock import create_autospec
 
@@ -146,10 +144,14 @@ def test_rupee_pickup_is_collected_once(game):
     assert game.rupees == 1 and not game.pickups
 
 
+def _run(matrix, duration=60):
+    zelda_quest.run_session(matrix, duration, QuestGame(), Renderer())
+
+
 def test_preexisting_stop_never_renders():
     matrix = create_autospec(RGBMatrix, instance=True)
     _shared.request_stop()
-    zelda_quest.run(matrix)
+    _run(matrix)
     matrix.SetImage.assert_not_called()
     matrix.Clear.assert_called_once()
 
@@ -216,7 +218,7 @@ def test_runner_honors_duration_and_clears(monkeypatch, duration):
     clock = [0.0]
     monkeypatch.setattr(zelda_quest.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(zelda_quest, "interruptible_sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
-    zelda_quest.run(matrix, duration)
+    _run(matrix, duration)
     assert clock[0] <= max(0, duration)
     assert matrix.SetImage.call_count == (3 if duration > 0 else 0)
     matrix.Clear.assert_called_once()
@@ -225,7 +227,7 @@ def test_runner_honors_duration_and_clears(monkeypatch, duration):
 def test_runner_stops_immediately_when_carousel_requests_it(monkeypatch):
     matrix = create_autospec(RGBMatrix, instance=True)
     matrix.SetImage.side_effect = lambda image: _shared.request_stop()
-    zelda_quest.run(matrix, 60)
+    _run(matrix, 60)
     matrix.SetImage.assert_called_once()
     matrix.Clear.assert_called_once()
 
@@ -234,23 +236,17 @@ def test_runner_clears_after_display_failure():
     matrix = create_autospec(RGBMatrix, instance=True)
     matrix.SetImage.side_effect = RuntimeError("display failure")
     with pytest.raises(RuntimeError, match="display failure"):
-        zelda_quest.run(matrix)
+        _run(matrix)
     matrix.Clear.assert_called_once()
 
 
 def test_real_simulator_run(matrix):
-    zelda_quest.run(matrix, duration=0.04)
+    _run(matrix, duration=0.04)
 
 
-def test_demo_and_carousel_registration(tmp_path):
-    from src.main import _sync_sequence_with_registry
+def test_short_demo_is_not_registered():
     from src.menu.menu_data import build_demos_menu
 
-    assert importlib.import_module(FEATURE_MODULES["zelda_quest"]).run is zelda_quest.run
-    menu = build_demos_menu()
-    assert any(item.payload == "zelda_quest" and item.label == "ZELDA QUEST" for item in menu.items)
-    config = {"sequence": []}
-    path = tmp_path / "config.json"
-    _sync_sequence_with_registry(config, str(path))
-    entries = json.loads(path.read_text())["sequence"]
-    assert {"name": "zelda_quest", "type": "effect", "enabled": True} in entries
+    assert "zelda_quest" not in FEATURE_MODULES
+    assert not hasattr(zelda_quest, "run")
+    assert all(item.payload != "zelda_quest" for item in build_demos_menu().items)
