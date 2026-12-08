@@ -137,7 +137,6 @@ _GAME_LABELS = {
     "package_boy": "PKG BOY",
     "death_ball": "DEATHBALL",
     "super_breakout": "S.BREAKOUT",
-    "breakout": "BREAKOUT",
     "portal_arena": "PORTAL",
     "pinball": "PINBALL",
     "galaga": "GALAGA",
@@ -151,7 +150,7 @@ _GAME_LABELS = {
 _GAME_ORDER = ["snake", "tetris", "pong", "pinball", "starfox", "galaga",
                "missile_command", "space_invaders", "tanks", "barricade",
                "package_boy",
-               "death_ball", "breakout", "super_breakout", "portal_arena"]
+               "death_ball", "super_breakout", "portal_arena"]
 
 
 def _ordered_games(playable) -> List[str]:

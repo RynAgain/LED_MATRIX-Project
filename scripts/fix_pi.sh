@@ -69,7 +69,6 @@ cat > "$CONFIG" << 'JSONEOF'
     {"name": "pong",            "type": "game",    "enabled": false},
     {"name": "fire",            "type": "effect",  "enabled": true},
     {"name": "tic_tac_toe",     "type": "game",    "enabled": false},
-    {"name": "breakout",        "type": "game",    "enabled": false},
     {"name": "billiards",       "type": "game",    "enabled": false},
     {"name": "time_display",    "type": "utility", "enabled": true},
     {"name": "bitcoin_price",   "type": "utility", "enabled": false},

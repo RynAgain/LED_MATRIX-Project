@@ -169,9 +169,9 @@ class TestMenuData:
 
     def test_games_menu_is_data_driven(self):
         """Adding a game to the playable set adds a row -- no engine edit."""
-        menu = build_games_menu(playable={"snake", "tetris", "pong", "breakout"})
+        menu = build_games_menu(playable={"snake", "tetris", "pong", "super_breakout"})
         names = {i.payload for i in menu.items if i.action is ItemAction.LAUNCH_GAME}
-        assert "breakout" in names
+        assert "super_breakout" in names
 
     def test_registry_resolves_games(self):
         reg = build_menu_registry()
