@@ -1,1435 +1,1411 @@
 #!/usr/bin/env python3
-"""
-Pinball -- Lost World inspired pinball on 64x64 LED matrix.
+"""Pinball on the 64x64 LED matrix.
 
-128x500 pixel playfield with 64x64 scrolling viewport that follows the ball
-on BOTH X and Y axes. Inspired by Bally's "Lost World" (1978).
+A 64x192 table seen through a vertically scrolling 64x64 window, so the whole
+width is always on screen. Physics run in SUBSTEPS per frame and every
+collider (walls, rubbers, bumpers, targets, flippers) is tested every
+substep; at MAX_SPEED the ball moves about half its radius between checks,
+which is what keeps it from tunnelling.
 
-Features:
-- Huge playfield (128x500) viewed through a 64x64 camera window
-- Camera smoothly tracks ball position on both axes
-- Full physics: gravity, bounce, friction, angular deflection
-- Two flippers with power-based deflection
-- 5 pop bumpers arranged in patterns
-- 4 slingshots
-- 8 drop targets in two banks
-- 3 rollover lane groups
-- Spinner gate
-- Orbit shot (loop around the top)
-- Ball-save timer on new ball
-- Left-outlane kickback (armed at start, re-armed via bottom rollovers)
-- Lock saucer: lock 2 balls, third entry starts 3-ball MULTIBALL (2x scoring)
-- End-of-ball bonus tally (units x 100 x multiplier; mult re-earned each ball)
-- Controller rumble on impacts (interactive mode)
-- Variable plunger with visual power gauge
-- 3 balls per game, bonus multiplier
-- Rich visual playfield with colored regions
+Rules: drop the three targets to light the lock. Two lit saucer shots lock
+balls; the third starts 3-ball multiball, during which the saucer pays a
+jackpot. The top lanes raise the end-of-ball bonus multiplier (the flippers
+rotate the lit lanes), the four bottom lanes re-arm the left-outlane
+kickback, and a left-lane shot that loops the arch scores an orbit. Plunging
+into the flashing top lane is the skill shot.
 
-Controls (INTERACTIVE):
-- LEFT: left flipper
-- RIGHT: right flipper
-- A (hold/release): plunger
-- UP: nudge up  (edge-triggered; max 3 per ball before TILT)
-- B: nudge left (edge-triggered; counts toward tilt limit)
-- Start+Select: quit
+Controls: LEFT/RIGHT flippers, hold and release A to plunge, UP and B nudge
+(the third nudge on a ball tilts it), START quits.
 """
 
-import random
 import logging
-import time
 import math
-from collections import deque
+import random
+import time
+
 from PIL import Image, ImageDraw
-from src.display._shared import should_stop, show_banner, safe_rumble
+
 from src.display._fonts import _draw_text, _text_width
+from src.display._shared import interruptible_sleep, safe_rumble, should_stop
+from src.display._utils import DIGITS
 
 logger = logging.getLogger(__name__)
 
-# --- Display ---
-DISPLAY_W, DISPLAY_H = 64, 64
 FPS = 30
-FRAME_DUR = 1.0 / FPS
+SUBSTEPS = 8
+VIEW = 64
+PF_W, PF_H = 64, 192
 
-# --- Playfield ---
-PF_W = 128
-PF_H = 500
+R = 1.5                 # ball radius
+GRAVITY = 0.12          # px/frame^2 down the table slope
+DRAG = 0.998            # per frame
+MAX_SPEED = 8.0         # px/frame, outside the plunger lane
+WALL_E = 0.45
+POST_E = 0.7
+FLIP_E = 0.35
+BALL_E = 0.9
+WALL_HALF = 0.5         # walls are 1px lines
 
-# --- Physics ---
-GRAVITY = 0.12
-BALL_RADIUS = 2
-BALL_FRICTION = 0.998
-BALL_MAX_SPEED = 9.0
-FLIPPER_POWER = 7.5
-HELD_FLIPPER_FACTOR = 0.85   # a held-up flipper pushes, a live stroke smacks
-FLIP_UP_SPEED = 0.45     # rad/frame during the up-stroke (snappy)
-FLIP_DOWN_SPEED = 0.18   # rad/frame returning to rest
-WALL_RESTITUTION = 0.62  # normal-bounce energy retained off walls
-BUMPER_POWER = 5.0
-SLINGSHOT_POWER = 4.0
-PLUNGER_MAX = 11.5  # must exceed ~9.8 to climb the full plunger lane
-NUDGE_POWER = 1.5
-KICKBACK_POWER = 10.5   # outlane kickback launch speed (capped in-field)
+BUMPER_KICK = 4.2
+SLING_KICK = 3.2
+KICKBACK_V = 6.6
+PLUNGER_MIN = 3.0
+PLUNGER_MAX = 7.6
+PLUNGER_CHARGE = 0.25   # power per frame while A is held
+NUDGE_V = 1.3
+TILT_LIMIT = 3
+NUDGE_DECAY = FPS * 10  # frames for one nudge warning to wear off
 
-# --- Lock saucer / multiball ---
-LOCK_POS = (26, 162)
-LOCK_RADIUS = 5
-LOCK_PTS = 1000
-MULTIBALL_BALLS = 3
+# Flippers: angles in screen space (y down); left rests tip-down at +0.5 rad.
+FLIP_LEN = 9.0
+FLIP_R0, FLIP_R1 = 1.5, 1.0     # capsule radius at pivot / tip
+FLIP_REST, FLIP_UP = 0.5, -0.45
+FLIP_UP_SPEED = 0.9             # rad/frame
+FLIP_DOWN_SPEED = 0.25
+FLIP_L_PIVOT = (18.0, 169.0)
+FLIP_R_PIVOT = (40.0, 169.0)
 
-# --- Scoring ---
+LANE_X = 57             # plunger lane inner wall
+LANE_BALL_X = 59.5
+DOCK_Y = PF_H - 8.0
+DRAIN_Y = PF_H - 3.0
+GATE = (57.0, 40.0, 62.0, 36.0)
+# Outlanes are only a little wider than the ball, so only a ball travelling
+# almost straight down the side wall gets in.
+OUTLANE_L = 1 + 2 * WALL_HALF + 2 * R + 0.6
+OUTLANE_R = LANE_X - (OUTLANE_L - 1)
+GUIDE_Y0, GUIDE_Y1 = 122.0, 131.0
+
+ARCH_C = (31.5, 31.5)
+ARCH_R = 30.5
+
+BUMPERS = [(19.0, 32.0, 4.0), (39.0, 32.0, 4.0), (29.0, 44.0, 4.0)]
+POSTS = [(3.0, 104.0, 2.0), (55.0, 104.0, 2.0)]
+SLINGS = [((11.0, 144.0), (11.0, 155.0), (15.5, 158.5)),
+          ((47.0, 144.0), (47.0, 155.0), (42.5, 158.5))]
+TARGET_XS = (23.0, 29.0, 35.0)
+TARGET_Y = 84.0
+TARGET_HALF = 2.5
+SAUCER = (48.0, 62.0)
+SAUCER_R = 2.2
+SAUCER_HOLD = 24
+TOP_LANES = [(21.0, 13.0), (29.0, 13.0), (37.0, 13.0)]
+BOTTOM_LANES = [((1 + OUTLANE_L) / 2, 146.0), ((OUTLANE_L + 11) / 2, 146.0),
+                ((47 + OUTLANE_R) / 2, 146.0), ((OUTLANE_R + LANE_X) / 2, 146.0)]
+SPINNER_Y = 50.0
+SPINNER_X1 = 9.0
+ORBIT_WINDOW = FPS * 3
+KICKBACK_ZONE = (OUTLANE_L, 148.0, 164.0)     # x <, y range
+
 BUMPER_PTS = 100
-SLING_PTS = 50
+SLING_PTS = 10
 TARGET_PTS = 500
-ROLLOVER_PTS = 200
-SPINNER_PTS = 50
+TARGETS_DONE_PTS = 2500
+LANE_PTS = 300
+LANES_DONE_PTS = 1000
+SPINNER_PTS = 25
 ORBIT_PTS = 2000
-ALL_TARGETS_BONUS = 5000
+SAUCER_PTS = 750
+LOCK_PTS = 1000
+JACKPOT_PTS = 10000
+SKILL_PTS = 5000
+BALL_SAVE_FRAMES = FPS * 6
+BALLS_PER_GAME = 3
+MULTIBALL_BALLS = 3
+GAME_OVER_FRAMES = FPS * 4
 
-# --- Colors ---
-BG_COLOR = (4, 20, 8)
-PLAYFIELD_DARK = (2, 12, 4)
-WALL_COLOR = (80, 60, 30)
-RAIL_COLOR = (120, 100, 60)
-FLIPPER_COLOR = (210, 210, 230)
-BALL_COLOR = (230, 230, 240)
+BG_TOP = (14, 10, 46)
+BG_BOTTOM = (4, 3, 16)
+WALL = (120, 128, 150)
+WALL_HI = (190, 196, 214)
+RUBBER = (225, 225, 215)
+FLIPPER = (235, 235, 240)
+FLIPPER_RUBBER = (210, 40, 40)
+BALL_COLOR = (205, 210, 220)
 BALL_SHINE = (255, 255, 255)
-BUMPER_CAP = (220, 40, 40)
-BUMPER_FLASH = (255, 255, 100)
-BUMPER_RING = (255, 180, 40)
-SLING_COLOR = (40, 200, 80)
-SLING_FLASH = (150, 255, 150)
-TARGET_UP = (255, 240, 60)
-TARGET_DOWN = (50, 40, 15)
-ROLLOVER_OFF = (40, 60, 120)
-ROLLOVER_ON = (100, 200, 255)
-SPINNER_COLOR = (200, 150, 50)
-ORBIT_COLOR = (80, 40, 150)
-PLUNGER_COLOR = (160, 100, 40)
-POWER_COLOR = (255, 50, 50)
-DRAIN_COLOR = (60, 10, 10)
+BUMPER_CAPS = [(220, 40, 40), (230, 190, 30), (40, 120, 230)]
+BUMPER_FLASH = (255, 255, 230)
+TARGET_ON = (255, 120, 30)
+TARGET_OFF = (50, 24, 10)
+LANE_ON = (90, 220, 255)
+LANE_OFF = (16, 40, 56)
+KICKBACK_ON = (255, 210, 50)
+LOCK_ON = (255, 70, 200)
+SHOOT_AGAIN = (255, 60, 60)
+SPINNER_COLOR = (230, 200, 120)
+SAUCER_COLOR = (60, 50, 80)
 SCORE_COLOR = (255, 200, 40)
-KICKBACK_COLOR = (255, 220, 60)
-LOCK_COLOR = (255, 120, 200)
+APRON = (24, 22, 34)
 
-# --- Playfield layout (world coordinates) ---
-WALL_L = 8
-WALL_R = PF_W - 8
-WALL_TOP = 8
+SEG, CIRC = 0, 1
+BAND = 8
 
-# Plunger lane
-PLUNGER_LANE_X = PF_W - 14
-PLUNGER_GATE_Y = 80
 
-# Flippers
-FLIP_Y = PF_H - 50
-FLIP_L_PIVOT = (38, FLIP_Y)
-FLIP_R_PIVOT = (PF_W - 38, FLIP_Y)
-FLIP_LENGTH = 20
-FLIP_REST_L = 0.35
-FLIP_UP_L = -0.7
-FLIP_REST_R = math.pi - 0.35
-FLIP_UP_R = math.pi + 0.7
+def _seg(x1, y1, x2, y2, e=WALL_E, tag=None):
+    dx, dy = x2 - x1, y2 - y1
+    return (SEG, x1, y1, x2, y2, e, tag, dx, dy, dx * dx + dy * dy)
 
-# Drain
-DRAIN_Y = PF_H - 20
 
-# Pop bumpers (5 total)
-BUMPERS = [
-    (50, 160, 9),
-    (78, 150, 9),
-    (64, 185, 10),
-    (40, 210, 8),
-    (88, 210, 8),
-]
+def _polyline(pts, **kw):
+    return [_seg(a[0], a[1], b[0], b[1], **kw) for a, b in zip(pts, pts[1:])]
 
-# Slingshots (4)
-SLINGSHOTS = [
-    {"p1": (22, FLIP_Y - 40), "p2": (38, FLIP_Y - 8), "nx": -0.7, "ny": -0.7},
-    {"p1": (PF_W - 38, FLIP_Y - 8), "p2": (PF_W - 22, FLIP_Y - 40), "nx": 0.7, "ny": -0.7},
-    {"p1": (20, 250), "p2": (35, 270), "nx": -0.8, "ny": -0.5},
-    {"p1": (PF_W - 35, 270), "p2": (PF_W - 20, 250), "nx": 0.8, "ny": -0.5},
-]
 
-# Drop targets (2 banks of 4)
-TARGET_BANK_A = [(30 + i * 14, 90, 10, 5) for i in range(4)]
-TARGET_BANK_B = [(34 + i * 14, 120, 10, 5) for i in range(4)]
-ALL_TARGETS = TARGET_BANK_A + TARGET_BANK_B
+def _arch_points(step_deg=10):
+    cx, cy = ARCH_C
+    return [(cx + ARCH_R * math.cos(math.radians(a)),
+             cy + ARCH_R * math.sin(math.radians(a)))
+            for a in range(180, 361, step_deg)]
 
-# Rollovers (3 groups)
-ROLLOVERS_TOP = [(44 + i * 16, 40) for i in range(4)]
-ROLLOVERS_MID = [(35 + i * 20, 280) for i in range(4)]
-ROLLOVERS_BOT = [(45 + i * 12, FLIP_Y - 55) for i in range(3)]
-ALL_ROLLOVERS = ROLLOVERS_TOP + ROLLOVERS_MID + ROLLOVERS_BOT
-ROLLOVER_GROUPS = [ROLLOVERS_TOP, ROLLOVERS_MID, ROLLOVERS_BOT]
-ROLLOVER_GROUP_STARTS = [0, len(ROLLOVERS_TOP),
-                         len(ROLLOVERS_TOP) + len(ROLLOVERS_MID)]
-ROLLOVER_GROUP_BONUS = 3000   # awarded when an entire lane group is lit
 
-TILT_LIMIT = 3       # max nudges per ball before TILT kills the flippers
-ORBIT_WINDOW = FPS * 4  # ticks to complete an orbit shot after entry
+def _target_y(x):
+    return TARGET_Y
 
-# Spinner
-SPINNER_POS = (64, 70)
 
-# Orbit markers
-ORBIT_ENTRY_L = (18, 100)
-ORBIT_EXIT_R = (PF_W - 18, 100)
+def _sling_normal(i):
+    (ax, ay), _, (cx, cy) = SLINGS[i]
+    dx, dy = cx - ax, cy - ay
+    n = math.hypot(dx, dy)
+    nx, ny = dy / n, -dx / n
+    centre_x = PF_W / 2
+    if (centre_x - ax) * nx < 0:
+        nx, ny = -nx, -ny
+    return nx, ny
 
-# Wall segments
-WALLS = [
-    (WALL_L, WALL_TOP, WALL_L, PF_H),
-    (WALL_R, WALL_TOP, WALL_R, PF_H),
-    (WALL_L, WALL_TOP, WALL_R, WALL_TOP),
-    (22, PF_H - 90, 22, PF_H - 40),
-    (32, PF_H - 90, 22, PF_H - 50),
-    (PF_W - 32, PF_H - 90, PF_W - 20, PF_H - 50),
-    (PF_W - 20, 60, PF_W - 20, PF_H - 10),
-    (15, 50, 15, 110),
-    (15, 50, 30, 20),
-    (PF_W - 8, 60, PF_W - 30, 20),
-    (30, 20, PF_W - 30, 20),
-    (50, 240, 50, 300),
-    (78, 240, 78, 300),
-    (44, 30, 44, 55),
-    (60, 28, 60, 55),
-    (76, 30, 76, 55),
-    (92, 30, 92, 55),
-]
+
+SLING_NORMALS = [_sling_normal(i) for i in range(len(SLINGS))]
+
+def _oneway(x1, y1, x2, y2, toward):
+    """A segment that only blocks balls on the side facing ``toward``."""
+    dx, dy = x2 - x1, y2 - y1
+    n = math.hypot(dx, dy)
+    nx, ny = dy / n, -dx / n
+    if (toward[0] - x1) * nx + (toward[1] - y1) * ny < 0:
+        nx, ny = -nx, -ny
+    return _seg(x1, y1, x2, y2, tag=("oneway", nx, ny))
+
+
+def build_colliders():
+    walls = []
+    arch = _arch_points()
+    walls += _polyline(arch)
+    walls.append(_seg(1, ARCH_C[1], 1, PF_H))
+    walls.append(_seg(62, ARCH_C[1], 62, PF_H))
+    walls.append(_seg(LANE_X, GATE[1], LANE_X, PF_H))
+    walls.append(_oneway(*GATE, toward=(PF_W / 2, 0)))
+    for x in (17, 25, 33, 41):
+        walls.append(_seg(x, 10, x, 17))
+    walls.append(_seg(SPINNER_X1, 40, SPINNER_X1, 62))
+    # One-way side gates: a ball rolling down a side wall is steered into the
+    # inlane, but a kickback launch passes up through them.
+    walls.append(_oneway(1, GUIDE_Y0, OUTLANE_L + 1.2, GUIDE_Y1, toward=(PF_W / 2, 0)))
+    walls.append(_oneway(LANE_X, GUIDE_Y0, OUTLANE_R - 1.2, GUIDE_Y1, toward=(PF_W / 2, 0)))
+    # Inlane guides end on the top face of the resting flipper, so a ball
+    # rolls straight onto it instead of settling in a dip by the pivot.
+    walls += _polyline([(OUTLANE_L, 138), (OUTLANE_L, 158), (FLIP_L_PIVOT[0] + 0.2, FLIP_L_PIVOT[1] - 1.6)])
+    walls += _polyline([(OUTLANE_R, 138), (OUTLANE_R, 158), (FLIP_R_PIVOT[0] - 0.2, FLIP_R_PIVOT[1] - 1.6)])
+    for i, (a, b, c) in enumerate(SLINGS):
+        walls.append(_seg(a[0], a[1], b[0], b[1]))
+        walls.append(_seg(b[0], b[1], c[0], c[1]))
+        walls.append(_seg(a[0], a[1], c[0], c[1], e=POST_E, tag=("sling", i)))
+    for i, x in enumerate(TARGET_XS):
+        walls.append(_seg(x - TARGET_HALF, _target_y(x - TARGET_HALF),
+                          x + TARGET_HALF, _target_y(x + TARGET_HALF),
+                          tag=("target", i)))
+    circles = [(CIRC, x, y, r, 0.0, ("bumper", i)) for i, (x, y, r) in enumerate(BUMPERS)]
+    circles += [(CIRC, x, y, r, POST_E, None) for x, y, r in POSTS]
+    return walls + circles
+
+
+COLLIDERS = build_colliders()
+
+
+def _build_bands(colliders):
+    bands = [[] for _ in range(PF_H // BAND + 1)]
+    pad = R + 1.0
+    for c in colliders:
+        if c[0] == SEG:
+            y0, y1 = min(c[2], c[4]), max(c[2], c[4])
+        else:
+            y0, y1 = c[2] - c[3], c[2] + c[3]
+        lo = max(0, int((y0 - pad) // BAND))
+        hi = min(len(bands) - 1, int((y1 + pad) // BAND))
+        for i in range(lo, hi + 1):
+            bands[i].append(c)
+    return bands
+
+
+BANDS = _build_bands(COLLIDERS)
 
 
 # ---------------------------------------------------------------------------
 # Game objects
 # ---------------------------------------------------------------------------
 
-class Particle:
-    """Visual spark/particle effect."""
-    __slots__ = ('x', 'y', 'vx', 'vy', 'color', 'life')
+class Ball:
+    def __init__(self, x=LANE_BALL_X, y=DOCK_Y, state="plunger"):
+        self.x, self.y = float(x), float(y)
+        self.vx = self.vy = 0.0
+        self.state = state          # "plunger" | "field" | "held"
+        self.auto = False           # auto-plunged (multiball) lane ball
+        self.held = 0
+        self.saucer_cd = 0
+        self.still = 0
+        self.on_flipper = None      # "L"/"R" while touching a flipper
+        self.orbit_until = 0
+        self.skill = False
+        self.lanes_inside = set()
 
-    def __init__(self, x, y, vx, vy, color, life=8):
-        self.x = float(x)
-        self.y = float(y)
-        self.vx = vx
-        self.vy = vy
-        self.color = color
-        self.life = life
+    @property
+    def speed(self):
+        return math.hypot(self.vx, self.vy)
+
+
+class Flipper:
+    def __init__(self, pivot, side):
+        self.px, self.py = pivot
+        self.side = side
+        s = 1 if side == "L" else -1
+        base = 0.0 if side == "L" else math.pi
+        self.rest = base + s * FLIP_REST
+        self.up = base + s * FLIP_UP
+        self.angle = self.rest
+        self.omega = 0.0            # rad/frame
+        self.active = False
+
+    def step(self):
+        target = self.up if self.active else self.rest
+        limit = (FLIP_UP_SPEED if self.active else FLIP_DOWN_SPEED) / SUBSTEPS
+        d = max(-limit, min(limit, target - self.angle))
+        self.angle += d
+        self.omega = d * SUBSTEPS
+
+    def tip(self):
+        return (self.px + FLIP_LEN * math.cos(self.angle),
+                self.py + FLIP_LEN * math.sin(self.angle))
+
+    def raised(self):
+        return abs(self.angle - self.up) < 0.05
+
+    def collide(self, b):
+        tx, ty = self.tip()
+        dx, dy = tx - self.px, ty - self.py
+        t = ((b.x - self.px) * dx + (b.y - self.py) * dy) / (FLIP_LEN * FLIP_LEN)
+        t = max(0.0, min(1.0, t))
+        cx, cy = self.px + t * dx, self.py + t * dy
+        lim = FLIP_R0 + (FLIP_R1 - FLIP_R0) * t + R
+        ox, oy = b.x - cx, b.y - cy
+        d2 = ox * ox + oy * oy
+        if d2 >= lim * lim:
+            return False
+        d = math.sqrt(d2)
+        nx, ny = (ox / d, oy / d) if d > 1e-6 else (0.0, -1.0)
+        svx, svy = -self.omega * (cy - self.py), self.omega * (cx - self.px)
+        rvx, rvy = b.vx - svx, b.vy - svy
+        vn = rvx * nx + rvy * ny
+        b.x, b.y = cx + nx * lim, cy + ny * lim
+        if vn < 0:
+            rvx -= (1 + FLIP_E) * vn * nx
+            rvy -= (1 + FLIP_E) * vn * ny
+            b.vx, b.vy = rvx + svx, rvy + svy
+        return True
+
+
+class Particle:
+    __slots__ = ("x", "y", "vx", "vy", "color", "life")
+
+    def __init__(self, x, y, vx, vy, color, life):
+        self.x, self.y, self.vx, self.vy = x, y, vx, vy
+        self.color, self.life = color, life
 
     def update(self):
         self.x += self.vx
         self.y += self.vy
-        self.vy += 0.05  # Slight gravity on sparks
+        self.vy += 0.05
         self.life -= 1
         return self.life > 0
 
 
-class Ball:
-    def __init__(self):
-        self.x = 0.0
-        self.y = 0.0
-        self.vx = 0.0
-        self.vy = 0.0
-        self.active = False
-        self.in_plunger = False
-        self.trail = deque(maxlen=6)  # motion-blur trail; deque evicts oldest automatically
-        # Previous substep position (per-ball anchor for the swept wall test)
-        self.sub_px = None
-        self.sub_py = None
-        self.spinner_contact = False
-        self.orbit_entry_side = None
-        self.orbit_expires = 0
-
-    def reset_to_plunger(self):
-        self.x = float(PLUNGER_LANE_X)
-        self.y = float(PF_H - 60)
-        self.vx = 0.0
-        self.vy = 0.0
-        self.active = True
-        self.in_plunger = True
-        self.trail.clear()
-        self.sub_px = None
-        self.sub_py = None
-        self.spinner_contact = False
-        self.orbit_entry_side = None
-        self.orbit_expires = 0
-
-    def launch(self, power):
-        self.vy = -power
-        self.vx = random.uniform(-0.2, 0.2)
-        self.in_plunger = False
-
-    def update(self, collide_fn=None):
-        """Update with substep physics; invoke collide_fn after each 2px sub-step.
-
-        Passing _step_collide from PinballGame means wall + flipper checks
-        run every sub-step, preventing the ball from tunnelling through thin
-        geometry at high speed.
-        """
-        if not self.active or self.in_plunger:
-            return
-        self.vy += GRAVITY
-        self.vx *= BALL_FRICTION
-        self.vy *= BALL_FRICTION
-        speed = math.sqrt(self.vx ** 2 + self.vy ** 2)
-        # Speed cap, except in the plunger lane: the launch needs ~10+ to
-        # climb the full lane, and gravity bleeds it back under the cap
-        # before the ball reaches the playfield anyway.
-        if speed > BALL_MAX_SPEED and self.x < PF_W - 20:
-            s = BALL_MAX_SPEED / speed
-            self.vx *= s
-            self.vy *= s
-        # Substep: move <=2px per step; run collision callback each step so
-        # fast balls cannot tunnel through walls or flippers between frames.
-        remaining = 1.0
-        while remaining > 1e-9 and self.active and not self.in_plunger:
-            speed = math.hypot(self.vx, self.vy)
-            step = min(remaining, 2.0 / speed) if speed > 0 else remaining
-            self.x += self.vx * step
-            self.y += self.vy * step
-            remaining -= step
-            if collide_fn is not None:
-                collide_fn()
-        # One trail point per frame (deque maxlen handles eviction)
-        self.trail.append((self.x, self.y))
-
-    def is_drained(self):
-        # Drain anywhere below DRAIN_Y. The previous x-range guard missed
-        # balls falling down the outlane gutters (x < 24), causing a
-        # permanent soft-lock where the ball fell off-screen forever.
-        return self.y > DRAIN_Y
-
-
-class Flipper:
-    def __init__(self, px, py, rest, up, side):
-        self.px = px
-        self.py = py
-        self.rest_angle = rest
-        self.up_angle = up
-        self.angle = rest
-        self.side = side
-        self.active = False
-        self.omega = 0.0
-        self.prev_angle = rest
-
-    def set_active(self, state):
-        self.active = state
-
-    def update(self):
-        # Constant angular speed (not a lerp) so omega stays strong through
-        # the whole stroke -- hits near the end of travel still have power.
-        self.prev_angle = self.angle
-        target = self.up_angle if self.active else self.rest_angle
-        diff = target - self.angle
-        max_step = FLIP_UP_SPEED if self.active else FLIP_DOWN_SPEED
-        step = max(-max_step, min(max_step, diff))
-        self.omega = step
-        self.angle += step
-
-    def get_tip(self):
-        return (self.px + FLIP_LENGTH * math.cos(self.angle),
-                self.py + FLIP_LENGTH * math.sin(self.angle))
-
-    def hit_ball(self, ball):
-        if self._hit_swept(ball):
-            return True
-        tx, ty = self.get_tip()
-        dx, dy = tx - self.px, ty - self.py
-        seg_len_sq = dx * dx + dy * dy
-        if seg_len_sq < 1:
-            return False
-        t = max(0, min(1, ((ball.x - self.px) * dx + (ball.y - self.py) * dy) / seg_len_sq))
-        cx = self.px + t * dx
-        cy = self.py + t * dy
-        dist = math.sqrt((ball.x - cx) ** 2 + (ball.y - cy) ** 2)
-        if dist < BALL_RADIUS + 4:
-            if dist < 0.5:
-                dist = 0.5
-            nx = (ball.x - cx) / dist
-            ny = (ball.y - cy) / dist
-            # Surface velocity of the flipper at the contact point:
-            # v = omega x r, perpendicular to the arm, scaled by distance
-            # from the pivot. This is what actually launches the ball.
-            arm = t * FLIP_LENGTH
-            sv_x = -arm * self.omega * math.sin(self.angle)
-            sv_y = arm * self.omega * math.cos(self.angle)
-            # Reflect the ball's velocity relative to the moving surface
-            # (preserves incoming momentum instead of overwriting it).
-            rvx = ball.vx - sv_x
-            rvy = ball.vy - sv_y
-            dot = rvx * nx + rvy * ny
-            if dot < 0:
-                rvx -= 2 * dot * nx * 0.85
-                rvy -= 2 * dot * ny * 0.85
-            ball.vx = rvx + sv_x * 1.6
-            ball.vy = rvy + sv_y * 1.6
-            # An active flipper guarantees a solid minimum launch, with a
-            # power gradient: tip hits (t~1) are stronger than base hits.
-            # Only when the contact normal faces upward -- a ball caught on
-            # the underside of the arm just gets the reflection.
-            #
-            # The launch must NOT require the arm to still be mid-stroke:
-            # the up-stroke lasts ~2 frames, so gating on omega gave a
-            # ~0.15 s timing window and anything pressed earlier produced a
-            # dead rebound (press 8+ frames early and the ball never left
-            # the flipper at all). A flipper HELD up now delivers a firm
-            # reduced-power push, and only a live stroke gets full power.
-            if self.active and ny < 0:
-                power = FLIPPER_POWER * (0.55 + 0.45 * t)
-                if abs(self.omega) <= 0.05:
-                    power *= HELD_FLIPPER_FACTOR
-                launch = ball.vx * nx + ball.vy * ny
-                if launch < power:
-                    ball.vx += nx * (power - launch)
-                    ball.vy += ny * (power - launch)
-                # The contact normal on a raised arm leans sideways, which
-                # bled most of the launch into vx; guarantee a real upward
-                # kick so the ball actually returns to the playfield.
-                min_vy = -power * 0.7
-                if ball.vy > min_vy:
-                    ball.vy = min_vy
-            # Cap the exit speed: hit_ball runs every 2px sub-step, and a
-            # ball that stays in contact across several sub-steps would have
-            # the surface-velocity term added repeatedly, pumping it to 3-5x
-            # the game speed cap (a half-screen teleport in a single frame).
-            sp = math.sqrt(ball.vx ** 2 + ball.vy ** 2)
-            cap = BALL_MAX_SPEED * 1.5
-            if sp > cap:
-                k = cap / sp
-                ball.vx *= k
-                ball.vy *= k
-            # Only push the ball out when actually penetrating; keeping the
-            # correction small lets it cradle on a raised flipper smoothly.
-            if dist < BALL_RADIUS + 2.5:
-                ball.x = cx + nx * (BALL_RADIUS + 2.5)
-                ball.y = cy + ny * (BALL_RADIUS + 2.5)
-            return True
-        return False
-
-    def _hit_swept(self, ball):
-        # Swept-stroke check: the up-stroke turns FLIP_UP_SPEED (0.45 rad,
-        # ~9 px at the tip) per frame while the arm's pose only updates once
-        # per frame, so a fast stroke can rotate clean past the ball between
-        # collision substeps -- the ball then sits UNDER the arm, the normal
-        # points down, and no launch ever fires (the lead-2 dead spot). If
-        # the ball lies inside the arc the arm swept this frame, treat it as
-        # a mid-sweep strike.
-        sweep = self.angle - self.prev_angle
-        if self.active and abs(sweep) > 0.2:
-            rx, ry = ball.x - self.px, ball.y - self.py
-            r = math.hypot(rx, ry)
-            if 1.0 < r < FLIP_LENGTH + BALL_RADIUS + 2:
-                rel = math.atan2(ry, rx)
-                # Angular offset of the ball from the stroke start, taken in
-                # the sweep's own frame so the right flipper's crossing of
-                # the +/-pi branch cut is handled.
-                d = (rel - self.prev_angle + math.pi) % (2 * math.pi) - math.pi
-                frac = d / sweep
-                if -0.1 <= frac <= 1.1:
-                    t = min(1.0, r / FLIP_LENGTH)
-                    arm = t * FLIP_LENGTH
-                    # Surface normal = direction the arm face is moving.
-                    s = 1.0 if sweep > 0 else -1.0
-                    nx = -s * math.sin(rel)
-                    ny = s * math.cos(rel)
-                    sv = abs(self.omega) * arm
-                    rvx = ball.vx - sv * nx
-                    rvy = ball.vy - sv * ny
-                    dot = rvx * nx + rvy * ny
-                    if dot < 0:
-                        rvx -= 2 * dot * nx * 0.85
-                        rvy -= 2 * dot * ny * 0.85
-                    ball.vx = rvx + sv * nx * 1.6
-                    ball.vy = rvy + sv * ny * 1.6
-                    if ny < 0:
-                        power = FLIPPER_POWER * (0.55 + 0.45 * t)
-                        launch = ball.vx * nx + ball.vy * ny
-                        if launch < power:
-                            ball.vx += nx * (power - launch)
-                            ball.vy += ny * (power - launch)
-                        min_vy = -power * 0.7
-                        if ball.vy > min_vy:
-                            ball.vy = min_vy
-                    sp = math.sqrt(ball.vx ** 2 + ball.vy ** 2)
-                    cap = BALL_MAX_SPEED * 1.5
-                    if sp > cap:
-                        k = cap / sp
-                        ball.vx *= k
-                        ball.vy *= k
-                    # Park the ball on the moving side of the arm's END pose
-                    # so the next substep doesn't re-detect it underneath.
-                    ex = -s * math.sin(self.angle)
-                    ey = s * math.cos(self.angle)
-                    ball.x = self.px + arm * math.cos(self.angle) + ex * (BALL_RADIUS + 2.5)
-                    ball.y = self.py + arm * math.sin(self.angle) + ey * (BALL_RADIUS + 2.5)
-                    return True
-        return False
-
-
-# ---------------------------------------------------------------------------
-# Main game
-# ---------------------------------------------------------------------------
-
 class PinballGame:
-    def __init__(self):
-        # Multiball: all live balls; balls[0] is the primary/plunger ball
-        self.balls = [Ball()]
-        self.flip_l = Flipper(FLIP_L_PIVOT[0], FLIP_L_PIVOT[1], FLIP_REST_L, FLIP_UP_L, 'L')
-        self.flip_r = Flipper(FLIP_R_PIVOT[0], FLIP_R_PIVOT[1], FLIP_REST_R, FLIP_UP_R, 'R')
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        self.flippers = {"L": Flipper(FLIP_L_PIVOT, "L"), "R": Flipper(FLIP_R_PIVOT, "R")}
+        self.balls = []
         self.score = 0
-        self.balls_left = 3
-        self.bonus_mult = 1
-        self.target_states = [True] * len(ALL_TARGETS)
-        self.rollover_states = [False] * len(ALL_ROLLOVERS)
-        self.bumper_flash = [0] * len(BUMPERS)
-        self.sling_flash = [0] * len(SLINGSHOTS)
-        self.spinner_angle = 0.0
-        self.spinner_spinning = 0
-        self.plunger_power = 0.0
-        self.plunger_charging = False
-        self.cam_x = (PF_W - DISPLAY_W) / 2.0
-        self.cam_y = float(PF_H - DISPLAY_H)
+        self.ball_number = 1
+        self.balls_left = BALLS_PER_GAME
         self.tick = 0
         self.game_over = False
-        self.ball_save_timer = 0
-        self.particles = []  # Visual spark effects
-        # --- Tilt ---
-        self.nudge_count = 0   # per-ball nudge counter (resets on drain)
-        self.tilt = False
-        self.tilt_timer = 0
-        # --- Orbit ---
-        self.orbit_flash = 0          # display frames for completion banner
-        # --- End-of-ball bonus ---
-        self.bonus_units = 0   # earned per ball; tallied x100 x mult on drain
-        # --- Kickback (left outlane) ---
-        self.kickback = True   # armed at game start; re-arm via bottom rollovers
-        self.kickback_flash = 0
-        # --- Lock saucer / multiball ---
+        self.over_timer = 0
+        self.targets_up = [True] * len(TARGET_XS)
+        self.raise_pending = False
+        self.target_reset = 0
+        self.top_lit = [False] * len(TOP_LANES)
+        self.bottom_lit = [False] * len(BOTTOM_LANES)
+        self.bonus_mult = 1
+        self.bonus_units = 0
+        self.kickback = True
+        self.lock_lit = False
         self.locked = 0
-        self.lock_cooldown = 0
-        # --- Haptics: per-frame impact strength (0..1), read by the
-        # interactive loop after update() to drive controller rumble ---
-        self.impact = 0.0
-        self._pending_impact = 0.0
-        # --- Generic event banner (LOCK / MULTIBALL / BONUS / KICKBACK) ---
-        self.banner_text = None
+        self.multiball = False
+        self.autoplunge = 0
+        self.autoplunge_cd = 0
+        self.orbits = 0
+        self.skill_lane = 0
+        self.ball_save = 0
+        self.save_pending = True
+        self.tilt = False
+        self.nudges = 0
+        self.nudge_timer = 0
+        self.spinner_angle = 0.0
+        self.spinner_speed = 0.0
+        self.bumper_flash = [0] * len(BUMPERS)
+        self.sling_flash = [0] * len(SLINGS)
+        self.sling_cd = [0] * len(SLINGS)
+        self.kick_flash = 0
+        self.particles = []
+        self.banner = None
         self.banner_color = (255, 255, 255)
         self.banner_timer = 0
-        # Static playfield (gradient + walls + rails + drain) rendered once;
-        # draw() crops the 64x64 viewport instead of redrawing ~30 primitives
-        # per frame -- keeps the Pi comfortably inside the 33ms frame budget.
-        self._bg = self._render_static_bg()
-        self.ball.reset_to_plunger()
+        self.impact = 0.0
+        self._pending_impact = 0.0
+        self.shake = 0
+        self.cam_y = float(PF_H - VIEW)
+        self.plunger_power = 0.0
+        self.prev_flip = {"L": False, "R": False}
+        self.drains = []            # (x, y) of each drained ball, for diagnostics
+        self._new_ball()
+
+    # --- ball lifecycle -----------------------------------------------------
 
     @property
     def ball(self):
-        """Primary ball (compatibility accessor for single-ball logic)."""
-        return self.balls[0]
+        """The plunger ball if one is docked, otherwise the first live ball."""
+        return self.plunger_ball() or (self.balls[0] if self.balls else None)
+
+    def plunger_ball(self):
+        for b in self.balls:
+            if b.state == "plunger":
+                return b
+        return None
+
+    def field_balls(self):
+        return [b for b in self.balls if b.state == "field"]
+
+    def _new_ball(self):
+        self.balls.append(Ball())
+        self.save_pending = True
+        self.skill_lane = self.rng.randrange(len(TOP_LANES))
+        self.plunger_power = 0.0
+
+    def charge_plunger(self):
+        if self.plunger_ball() and not self.game_over:
+            self.plunger_power = min(PLUNGER_MAX, self.plunger_power + PLUNGER_CHARGE)
+
+    def release_plunger(self, power=None):
+        b = self.plunger_ball()
+        power = self.plunger_power if power is None else power
+        self.plunger_power = 0.0
+        if b is None or power < PLUNGER_MIN:
+            return False
+        self._launch(b, power)
+        return True
+
+    def _launch(self, b, power):
+        b.state = "field"
+        b.x, b.y = LANE_BALL_X, DOCK_Y
+        b.vx, b.vy = 0.0, -min(PLUNGER_MAX, power)
+        b.skill = not b.auto
+        if self.save_pending and not b.auto:
+            self.ball_save = BALL_SAVE_FRAMES
+            self.save_pending = False
 
     @property
     def score_mult(self):
-        """Effective scoring multiplier: bonus mult, doubled during multiball."""
-        return self.bonus_mult * (2 if len(self.balls) > 1 else 1)
+        return 2 if self.multiball else 1
 
-    @property
-    def orbit_active(self):
-        return any(b.active and not b.in_plunger and b.orbit_entry_side is not None
-                   and self.tick < b.orbit_expires for b in self.balls)
+    def _add(self, pts):
+        self.score += pts * self.score_mult
 
-    @staticmethod
-    def _render_static_bg():
-        bg = Image.new("RGB", (PF_W, PF_H), PLAYFIELD_DARK)
-        d = ImageDraw.Draw(bg)
-        # Depth gradient: jungle green fades darker toward the drain
-        for band in range(0, PF_H, 8):
-            shade = max(0.0, 1.0 - band / float(PF_H))
-            d.rectangle([(0, band), (PF_W - 1, band + 7)],
-                        fill=(int(3 + 9 * shade),
-                              int(13 + 23 * shade),
-                              int(5 + 11 * shade)))
-        for x1, y1, x2, y2 in WALLS:
-            d.line([(x1, y1), (x2, y2)], fill=WALL_COLOR)
-        d.line([(WALL_L, WALL_TOP), (WALL_L, PF_H - 1)], fill=RAIL_COLOR)
-        d.line([(WALL_R, WALL_TOP), (WALL_R, PF_H - 1)], fill=RAIL_COLOR)
-        d.rectangle([(WALL_L, DRAIN_Y), (WALL_R, DRAIN_Y + 3)], fill=DRAIN_COLOR)
-        return bg
+    def _show(self, text, color, frames=FPS * 3 // 2):
+        self.banner, self.banner_color, self.banner_timer = text, color, frames
 
-    def _collide_walls(self, b):
-        if b.x < WALL_L + BALL_RADIUS:
-            b.x = WALL_L + BALL_RADIUS
-            if b.vx < 0:
-                b.vx = -b.vx * WALL_RESTITUTION
-        if b.x > WALL_R - BALL_RADIUS:
-            b.x = WALL_R - BALL_RADIUS
-            if b.vx > 0:
-                b.vx = -b.vx * WALL_RESTITUTION
-        if b.y < WALL_TOP + BALL_RADIUS:
-            b.y = WALL_TOP + BALL_RADIUS
-            if b.vy < 0:
-                b.vy = -b.vy * WALL_RESTITUTION
-        if b.in_plunger:
-            b.x = PLUNGER_LANE_X
-            b.vx = 0
-        # NOTE: no artificial lane clamp here. The old clamp teleported every
-        # freshly launched ball from x=114 to x=106 -- straight through the
-        # lane wall (the main source of visible clipping). The wall at
-        # x = PF_W - 20 already keeps playfield balls out of the lane.
-        elif (b.x > PF_W - 20 and b.y > PF_H - 62 and b.vy > 0):
-            # Weak launch fell back down the lane: re-dock on the plunger
-            b.reset_to_plunger()
+    def _bump(self, strength):
+        self.impact = max(self.impact, strength)
 
-        # Resolve only the DEEPEST penetrating segment. Resolving every
-        # overlapping segment in one pass fights itself at corners where
-        # two walls meet, causing jitter and phantom deflections.
-        contact_r = BALL_RADIUS + 1.5
-        for _resolve_pass in range(3):
-            best = None
-            best_depth = 0.0
-            for x1, y1, x2, y2 in WALLS:
-                dx, dy = x2 - x1, y2 - y1
-                seg_sq = dx * dx + dy * dy
-                if seg_sq < 1:
+    def _sparks(self, x, y, color, n=4, speed=1.5, life=8):
+        for _ in range(n):
+            a = self.rng.uniform(0, 2 * math.pi)
+            s = self.rng.uniform(0.4, speed)
+            self.particles.append(Particle(x, y, math.cos(a) * s, math.sin(a) * s, color, life))
+
+    # --- input ----------------------------------------------------------------
+
+    def nudge(self, dx, dy):
+        field = self.field_balls()
+        if self.game_over or self.tilt or not field:
+            return
+        self.nudges += 1
+        self.nudge_timer = NUDGE_DECAY
+        self.shake = 4
+        if self.nudges >= TILT_LIMIT:
+            self.tilt = True
+            self._show("TILT", (255, 40, 40), FPS * 3)
+            self._pending_impact = 1.0
+            self._bump(1.0)
+            return
+        if self.nudges == TILT_LIMIT - 1:
+            self._show("WARNING", (255, 160, 40))
+        for b in field:
+            b.vx += dx * NUDGE_V
+            b.vy += dy * NUDGE_V
+
+    # --- physics ----------------------------------------------------------------
+
+    def _collide_static(self, b):
+        band = BANDS[min(len(BANDS) - 1, max(0, int(b.y) // BAND))]
+        for c in band:
+            if c[0] == SEG:
+                _, x1, y1, x2, y2, e, tag, dx, dy, l2 = c
+                if tag is not None and tag[0] == "target" and not self.targets_up[tag[1]]:
                     continue
-                t = max(0, min(1, ((b.x - x1) * dx + (b.y - y1) * dy) / seg_sq))
+                t = ((b.x - x1) * dx + (b.y - y1) * dy) / l2
+                t = 0.0 if t < 0 else (1.0 if t > 1 else t)
                 cx, cy = x1 + t * dx, y1 + t * dy
-                ddx, ddy = b.x - cx, b.y - cy
-                dist_sq = ddx * ddx + ddy * ddy
-                if dist_sq >= contact_r * contact_r:
-                    continue
-                dist = math.sqrt(dist_sq) if dist_sq > 0.09 else 0.3
-                depth = contact_r - dist
-                if depth > best_depth:
-                    best_depth = depth
-                    best = (cx, cy, (b.x - cx) / dist, (b.y - cy) / dist)
-            if best is None:
-                break
-            cx, cy, nx, ny = best
-            dot = b.vx * nx + b.vy * ny
-            if dot < -0.6:
-                # Real bounce: reflect the normal part with restitution,
-                # lightly damp the tangential part.
-                tvx = b.vx - dot * nx
-                tvy = b.vy - dot * ny
-                b.vx = tvx * 0.96 - dot * nx * WALL_RESTITUTION
-                b.vy = tvy * 0.96 - dot * ny * WALL_RESTITUTION
-            elif dot < 0:
-                # Grazing/rolling contact: cancel the normal component only
-                # so the ball rolls along the wall instead of micro-bouncing.
-                b.vx -= dot * nx
-                b.vy -= dot * ny
-            b.x = cx + nx * contact_r
-            b.y = cy + ny * contact_r
-
-    def _collide_bumpers(self, b):
-        for i, (bx, by, br) in enumerate(BUMPERS):
-            dx, dy = b.x - bx, b.y - by
-            dist = math.sqrt(dx * dx + dy * dy)
-            if dist < br + BALL_RADIUS:
-                if dist < 1:
-                    dist = 1
-                nx, ny = dx / dist, dy / dist
-                # Kick scales slightly with incoming speed and deflects a
-                # touch randomly -- pop bumpers feel alive, not scripted.
-                spd = math.sqrt(b.vx ** 2 + b.vy ** 2)
-                kick = BUMPER_POWER + min(2.0, spd * 0.25)
-                ang = math.atan2(ny, nx) + random.uniform(-0.18, 0.18)
-                b.vx = math.cos(ang) * kick
-                b.vy = math.sin(ang) * kick
-                b.x = bx + nx * (br + BALL_RADIUS + 2)
-                b.y = by + ny * (br + BALL_RADIUS + 2)
-                self.score += BUMPER_PTS * self.score_mult
-                self.bumper_flash[i] = 8
-                self.impact = max(self.impact, 0.5)
-                # Spawn sparks
-                for _ in range(4):
-                    self.particles.append(Particle(
-                        b.x, b.y,
-                        random.uniform(-2, 2), random.uniform(-2, 2),
-                        BUMPER_FLASH, life=10
-                    ))
-
-    def _collide_slingshots(self, b):
-        for i, sl in enumerate(SLINGSHOTS):
-            p1, p2 = sl["p1"], sl["p2"]
-            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
-            seg_sq = dx * dx + dy * dy
-            if seg_sq < 1:
-                continue
-            t = max(0, min(1, ((b.x - p1[0]) * dx + (b.y - p1[1]) * dy) / seg_sq))
-            cx = p1[0] + t * dx
-            cy = p1[1] + t * dy
-            dist = math.sqrt((b.x - cx) ** 2 + (b.y - cy) ** 2)
-            approaching = (b.vx * sl["nx"] + b.vy * sl["ny"]) < 0
-            # Only the FRONT (rubber) face kicks. Side test uses a cross
-            # product against the sling LINE, not (ball - closest)/dist,
-            # which is numerically noisy when the ball sits on the line
-            # and could fire the kick backward through the sling.
-            side = dx * (b.y - p1[1]) - dy * (b.x - p1[0])
-            front_sign = dx * sl["ny"] - dy * sl["nx"]
-            in_front = side * front_sign > 0
-            if (dist < BALL_RADIUS + 5 and approaching and in_front
-                    and self.sling_flash[i] == 0):
-                b.vx += sl["nx"] * SLINGSHOT_POWER
-                b.vy += sl["ny"] * SLINGSHOT_POWER
-                # Deterministic push-out along the KICK normal from the
-                # closest point: always lands on the front face regardless
-                # of how close to the line the contact was.
-                b.x = cx + sl["nx"] * (BALL_RADIUS + 5)
-                b.y = cy + sl["ny"] * (BALL_RADIUS + 5)
-                self.score += SLING_PTS * self.score_mult
-                self.sling_flash[i] = 6
-                self.impact = max(self.impact, 0.4)
-                for _ in range(3):
-                    self.particles.append(Particle(
-                        b.x, b.y,
-                        random.uniform(-1.5, 1.5), random.uniform(-2, 0),
-                        SLING_FLASH, life=8
-                    ))
-
-    def _collide_targets(self, b):
-        for i, (tx, ty, tw, th) in enumerate(ALL_TARGETS):
-            if not self.target_states[i]:
-                continue
-            if abs(b.x - tx) < tw / 2 + BALL_RADIUS and abs(b.y - ty) < th / 2 + BALL_RADIUS:
-                self.target_states[i] = False
-                self.score += TARGET_PTS * self.score_mult
-                self.bonus_units += 2
-                b.vy = abs(b.vy) * 0.4 + 1.0
-                if not any(self.target_states):
-                    self.score += ALL_TARGETS_BONUS * self.score_mult
-                    self.bonus_mult = min(5, self.bonus_mult + 1)
-                    self.target_states = [True] * len(ALL_TARGETS)
-
-    def _collide_rollovers(self, b):
-        for i, (rx, ry) in enumerate(ALL_ROLLOVERS):
-            if abs(b.x - rx) < 7 and abs(b.y - ry) < 7:
-                if not self.rollover_states[i]:
-                    self.rollover_states[i] = True
-                    self.score += ROLLOVER_PTS * self.score_mult
-                    self.bonus_units += 1
-                    # Group-completion bonus + reset so the group can be re-lit
-                    for g, start in enumerate(ROLLOVER_GROUP_STARTS):
-                        g_len = len(ROLLOVER_GROUPS[g])
-                        if start <= i < start + g_len:
-                            if all(self.rollover_states[start:start + g_len]):
-                                self.score += ROLLOVER_GROUP_BONUS * self.score_mult
-                                for k in range(start, start + g_len):
-                                    self.rollover_states[k] = False
-                                # Bottom lane group re-arms the kickback
-                                if g == 2 and not self.kickback:
-                                    self.kickback = True
-                                    self._show_banner_text("KICKBACK ARMED",
-                                                           KICKBACK_COLOR)
-                            break
-
-    def _collide_spinner(self, b):
-        sx, sy = SPINNER_POS
-        touching = abs(b.x - sx) < 8 and abs(b.y - sy) < 6
-        if touching and not b.spinner_contact:
-            self.spinner_spinning = 20
-            self.score += SPINNER_PTS * self.score_mult
-        b.spinner_contact = touching
-
-    def _step_collide(self, b):
-        """Per-substep wall + flipper collision (invoked from Ball.update callback).
-
-        Only walls and flippers need per-substep checking. Bumpers/slings/
-        targets/rollovers/spinner are large enough to detect per-frame.
-        """
-        self._swept_wall_check(b)
-        self._collide_walls(b)
-        hit_l = self.flip_l.hit_ball(b)
-        hit_r = self.flip_r.hit_ball(b)
-        if (hit_l and self.flip_l.active) or (hit_r and self.flip_r.active):
-            self.impact = max(self.impact, 0.25)
-        # Record post-resolution position: always a valid, non-penetrating
-        # spot, so the next swept test starts from safe ground.
-        b.sub_px = b.x
-        b.sub_py = b.y
-
-    def _swept_wall_check(self, b):
-        """Catch true wall crossings the distance test can miss.
-
-        If the path from the previous substep position to the current one
-        intersects a wall segment, the ball is snapped back to the contact
-        point on the side it came from and its normal velocity reflected.
-        Without this, a positional correction (flipper/sling push-out) can
-        land the ball past a wall centerline, after which the distance
-        check resolves it to the WRONG side -- visible as clipping.
-        """
-        px, py = b.sub_px, b.sub_py
-        if px is None:
-            return
-        mx, my = b.x - px, b.y - py
-        if mx * mx + my * my < 1e-6:
-            return
-        for x1, y1, x2, y2 in WALLS:
-            wx, wy = x2 - x1, y2 - y1
-            denom = mx * wy - my * wx
-            if abs(denom) < 1e-9:
-                continue
-            s = ((x1 - px) * wy - (y1 - py) * wx) / denom
-            u = ((x1 - px) * my - (y1 - py) * mx) / denom
-            if 0.0 <= s <= 1.0 and 0.0 <= u <= 1.0:
-                ix = px + s * mx
-                iy = py + s * my
-                wlen = math.sqrt(wx * wx + wy * wy)
-                nx, ny = wy / wlen, -wx / wlen
-                # Normal must point back toward where the ball came from
-                if (px - ix) * nx + (py - iy) * ny < 0:
-                    nx, ny = -nx, -ny
-                b.x = ix + nx * (BALL_RADIUS + 1.5)
-                b.y = iy + ny * (BALL_RADIUS + 1.5)
-                dot = b.vx * nx + b.vy * ny
-                if dot < 0:
-                    b.vx -= (1 + WALL_RESTITUTION) * dot * nx
-                    b.vy -= (1 + WALL_RESTITUTION) * dot * ny
-                return
-
-    def _collide_orbit(self, b):
-        """Detect and score an orbit shot: ball traverses the top loop.
-
-        Starts when the ball crosses either orbit marker with enough lateral
-        speed; scores when it exits through the opposite marker within
-        ORBIT_WINDOW ticks.
-        """
-        ex, ey = ORBIT_ENTRY_L
-        rx, ry = ORBIT_EXIT_R
-        if self.tick >= b.orbit_expires:
-            b.orbit_entry_side = None
-        if b.orbit_entry_side is None:
-            if abs(b.x - ex) < 10 and abs(b.y - ey) < 15 and b.vx > 1.0:
-                b.orbit_entry_side = "L"
-            elif abs(b.x - rx) < 10 and abs(b.y - ry) < 15 and b.vx < -1.0:
-                b.orbit_entry_side = "R"
+                lim = WALL_HALF + R
             else:
-                return
-            b.orbit_expires = self.tick + ORBIT_WINDOW
-            return
-        exit_x, exit_y = ORBIT_EXIT_R if b.orbit_entry_side == "L" else ORBIT_ENTRY_L
-        if abs(b.x - exit_x) < 10 and abs(b.y - exit_y) < 15:
-            self.score += ORBIT_PTS * self.score_mult
-            self.bonus_units += 5
-            self.orbit_flash = 25
-            b.orbit_entry_side = None
-            for _ in range(8):
-                self.particles.append(Particle(
-                    exit_x, exit_y,
-                    random.uniform(-3, 3), random.uniform(-3, 0),
-                    (180, 100, 255), life=18))
+                _, cx, cy, rad, e, tag = c
+                lim = rad + R
+            ox, oy = b.x - cx, b.y - cy
+            d2 = ox * ox + oy * oy
+            if d2 >= lim * lim:
+                continue
+            if tag is not None and tag[0] == "oneway":
+                _, gx, gy = tag
+                if (b.x - x1) * gx + (b.y - y1) * gy < 0 or b.vx * gx + b.vy * gy > 0:
+                    continue
+            d = math.sqrt(d2)
+            nx, ny = (ox / d, oy / d) if d > 1e-6 else (0.0, -1.0)
+            b.x, b.y = cx + nx * lim, cy + ny * lim
+            vn = b.vx * nx + b.vy * ny
+            if vn < 0:
+                b.vx -= (1 + e) * vn * nx
+                b.vy -= (1 + e) * vn * ny
+                if tag is not None and tag[0] != "oneway":
+                    self._on_hit(b, tag, -vn, nx, ny)
 
-    def _show_banner_text(self, text, color):
-        self.banner_text = text
-        self.banner_color = color
-        self.banner_timer = int(FPS * 1.5)
+    def _on_hit(self, b, tag, impact, nx, ny):
+        kind, i = tag
+        if kind == "bumper":
+            vn = b.vx * nx + b.vy * ny
+            b.vx += (BUMPER_KICK - vn) * nx
+            b.vy += (BUMPER_KICK - vn) * ny
+            if self.bumper_flash[i] < 4:
+                self._add(BUMPER_PTS)
+                self.bumper_flash[i] = 6
+                self._bump(0.45)
+                self._sparks(b.x - nx * R, b.y - ny * R, BUMPER_FLASH)
+        elif kind == "sling":
+            if self.sling_cd[i] == 0 and impact > 0.3:
+                kx, ky = SLING_NORMALS[i]
+                b.vx += kx * SLING_KICK
+                b.vy += ky * SLING_KICK
+                self.sling_cd[i] = 5
+                self.sling_flash[i] = 5
+                self._add(SLING_PTS)
+                self._bump(0.35)
+                self._sparks(b.x, b.y, RUBBER, n=3)
+        elif kind == "target":
+            if ny > 0 and impact > 0.4:
+                self.targets_up[i] = False
+                self._add(TARGET_PTS)
+                self.bonus_units += 2
+                self._bump(0.3)
+                self._sparks(TARGET_XS[i], TARGET_Y, TARGET_ON, n=5)
+                if not any(self.targets_up):
+                    self._add(TARGETS_DONE_PTS)
+                    self.target_reset = FPS * 2
+                    if not self.multiball:
+                        self.lock_lit = True
+                        self._show("LOCK LIT", LOCK_ON)
 
-    def _award_end_of_ball_bonus(self):
-        """Classic end-of-ball bonus: units earned this ball x 100 x mult.
+    def _collide_balls(self):
+        field = self.field_balls()
+        for i in range(len(field)):
+            a = field[i]
+            for b in field[i + 1:]:
+                dx, dy = b.x - a.x, b.y - a.y
+                d2 = dx * dx + dy * dy
+                if d2 >= 4 * R * R or d2 < 1e-9:
+                    continue
+                d = math.sqrt(d2)
+                nx, ny = dx / d, dy / d
+                push = (2 * R - d) / 2
+                a.x -= nx * push
+                a.y -= ny * push
+                b.x += nx * push
+                b.y += ny * push
+                vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
+                if vn < 0:
+                    j = -(1 + BALL_E) * vn / 2
+                    a.vx -= j * nx
+                    a.vy -= j * ny
+                    b.vx += j * nx
+                    b.vy += j * ny
 
-        The multiplier is part of the payoff and must be re-earned each
-        ball -- that is what makes clearing target banks matter.
-        """
-        bonus = self.bonus_units * 100 * self.bonus_mult
-        if bonus > 0:
-            self.score += bonus
-            self._show_banner_text(f"BONUS {bonus}", SCORE_COLOR)
-        self.bonus_units = 0
-        self.bonus_mult = 1
+    def _sensors(self, b, py):
+        lane = None
+        for i, (lx, ly) in enumerate(TOP_LANES):
+            if abs(b.x - lx) < 2.5 and abs(b.y - ly) < 3:
+                lane = ("top", i)
+        for i, (lx, ly) in enumerate(BOTTOM_LANES):
+            if abs(b.x - lx) < 2.5 and abs(b.y - ly) < 3:
+                lane = ("bottom", i)
+        if lane is not None and lane not in b.lanes_inside:
+            self._roll_over(b, *lane)
+        b.lanes_inside = {lane} if lane is not None else set()
 
-    def _collide_lock(self, b):
-        """Lock saucer: capture two balls, the third entry starts MULTIBALL."""
-        if self.lock_cooldown > 0:
-            return
-        lx, ly = LOCK_POS
-        if (b.x - lx) ** 2 + (b.y - ly) ** 2 > (LOCK_RADIUS + BALL_RADIUS) ** 2:
-            return
-        self.lock_cooldown = FPS  # debounce saucer interactions
-        if len(self.balls) == 1 and self.locked < 2:
-            self.locked += 1
-            self.score += LOCK_PTS * self.score_mult
-            self.bonus_units += 5
-            self.impact = max(self.impact, 0.6)
-            self._show_banner_text(f"BALL {self.locked} LOCKED", LOCK_COLOR)
-            b.reset_to_plunger()
-            self.ball_save_timer = FPS * 3
-        elif len(self.balls) == 1:
-            # Third ball into the saucer releases everything: MULTIBALL
-            self.locked = 0
-            self.impact = max(self.impact, 1.0)
-            self._show_banner_text("MULTIBALL", (255, 60, 255))
-            b.x, b.y = float(lx), float(ly - LOCK_RADIUS - BALL_RADIUS - 1)
-            b.vx, b.vy = 2.0, -3.0
-            b.sub_px = b.sub_py = None
-            for k in range(MULTIBALL_BALLS - 1):
-                nb = Ball()
-                nb.active = True
-                nb.in_plunger = False
-                nb.x = float(lx + k * 6 - 3)
-                nb.y = float(ly - LOCK_RADIUS - BALL_RADIUS - 1)
-                nb.vx = -2.0 + k * 4.0
-                nb.vy = -4.0
-                self.balls.append(nb)
-            for _ in range(12):
-                self.particles.append(Particle(
-                    lx, ly, random.uniform(-3, 3), random.uniform(-4, 0),
-                    (255, 60, 255), life=18))
-        else:
-            # Saucer hit during multiball: points and a quick eject
-            self.score += 500 * self.score_mult
-            b.y = float(ly - LOCK_RADIUS - BALL_RADIUS - 1)
-            b.vx, b.vy = random.uniform(-1.0, 1.0), -3.0
+        if b.x < SPINNER_X1 and (py - SPINNER_Y) * (b.y - SPINNER_Y) <= 0 and py != b.y:
+            self.spinner_speed = max(self.spinner_speed, min(0.9, abs(b.vy) * 0.15))
+            if b.vy < -2.0:
+                b.orbit_until = self.tick + ORBIT_WINDOW
+        if b.orbit_until > self.tick and b.x > 46 and b.y < 26:
+            b.orbit_until = 0
+            self.orbits += 1
+            self._add(ORBIT_PTS * min(self.orbits, 5))
+            self.bonus_units += 3
+            self._show("ORBIT %d" % self.orbits, (190, 120, 255))
+            self._sparks(b.x, b.y, (190, 120, 255), n=8, speed=2, life=14)
 
-    def _kickback_check(self, b):
-        """Left-outlane kickback: if armed, fires the ball back up the lane
-        instead of letting it drain. One shot; re-armed by completing the
-        bottom rollover group."""
-        if not self.kickback:
-            return
-        if b.x < 22 and b.y > FLIP_Y + 10 and b.vy > 0:
+        kx, ky0, ky1 = KICKBACK_ZONE
+        if self.kickback and b.x < kx and ky0 < b.y < ky1 and b.vy > 0:
             self.kickback = False
-            self.kickback_flash = 12
-            b.vx, b.vy = 0.4, -KICKBACK_POWER
-            self.impact = max(self.impact, 0.8)
-            self._show_banner_text("KICKBACK", KICKBACK_COLOR)
-            for _ in range(6):
-                self.particles.append(Particle(
-                    b.x, b.y, random.uniform(-1, 1), random.uniform(-3, -1),
-                    KICKBACK_COLOR, life=12))
+            self.kick_flash = 12
+            b.vx, b.vy = 0.3, -KICKBACK_V
+            self._bump(0.8)
+            self._show("KICKBACK", KICKBACK_ON)
+            self._sparks(b.x, b.y, KICKBACK_ON, n=6, speed=2, life=12)
+
+        if b.saucer_cd == 0 and b.speed < 5.0:
+            sx, sy = SAUCER
+            if (b.x - sx) ** 2 + (b.y - sy) ** 2 < SAUCER_R * SAUCER_R:
+                b.state = "held"
+                b.held = SAUCER_HOLD
+                b.x, b.y, b.vx, b.vy = sx, sy, 0.0, 0.0
+                self._bump(0.5)
+
+    def _roll_over(self, b, group, i):
+        if group == "top":
+            if b.skill and i == self.skill_lane:
+                self._add(SKILL_PTS)
+                self._show("SKILL SHOT", (120, 255, 120))
+            b.skill = False
+            if not self.top_lit[i]:
+                self.top_lit[i] = True
+                self._add(LANE_PTS)
+                self.bonus_units += 1
+            if all(self.top_lit):
+                self.top_lit = [False] * len(TOP_LANES)
+                self._add(LANES_DONE_PTS)
+                if self.bonus_mult < 5:
+                    self.bonus_mult += 1
+                    self._show("BONUS %dX" % self.bonus_mult, LANE_ON)
+        else:
+            if not self.bottom_lit[i]:
+                self.bottom_lit[i] = True
+                self._add(LANE_PTS // 3)
+                self.bonus_units += 1
+            if all(self.bottom_lit):
+                self.bottom_lit = [False] * len(BOTTOM_LANES)
+                self._add(LANES_DONE_PTS)
+                if not self.kickback:
+                    self.kickback = True
+                    self._show("KICKBACK LIT", KICKBACK_ON)
+
+    def _release_saucer(self, b):
+        b.saucer_cd = FPS
+        live = [x for x in self.balls if x is not b]
+        if self.multiball:
+            self._add(JACKPOT_PTS)
+            self._show("JACKPOT", (255, 255, 120))
+            self._sparks(b.x, b.y, (255, 255, 120), n=12, speed=2.5, life=16)
+        elif self.lock_lit and self.locked < MULTIBALL_BALLS - 1:
+            self.locked += 1
+            self.lock_lit = False
+            self._raise_targets()
+            self._add(LOCK_PTS)
+            self.bonus_units += 5
+            self._show("BALL %d LOCKED" % self.locked, LOCK_ON)
+            self.balls.remove(b)
+            if not live:
+                self.balls.append(Ball())
+            return
+        elif self.lock_lit:
+            self.locked = 0
+            self.lock_lit = False
+            self.multiball = True
+            self._raise_targets()
+            self.autoplunge += MULTIBALL_BALLS - 1
+            self.autoplunge_cd = FPS // 2
+            self._show("MULTIBALL", (255, 80, 255), FPS * 2)
+            self._bump(1.0)
+            self._sparks(b.x, b.y, (255, 80, 255), n=12, speed=2.5, life=18)
+        else:
+            self._add(SAUCER_PTS)
+        b.state = "field"
+        b.vx, b.vy = -2.4 + self.rng.uniform(-0.4, 0.4), 2.2
+
+    def _physics(self):
+        field = self.field_balls()
+        prev = [(b.x, b.y) for b in field]
+        for b in field:
+            b.on_flipper = None
+        for _ in range(SUBSTEPS):
+            for f in self.flippers.values():
+                f.step()
+            for k, b in enumerate(field):
+                if b.state != "field":
+                    continue
+                py = b.y
+                b.vy += GRAVITY / SUBSTEPS
+                b.x += b.vx / SUBSTEPS
+                b.y += b.vy / SUBSTEPS
+                self._collide_static(b)
+                for side, f in self.flippers.items():
+                    if f.collide(b):
+                        b.on_flipper = side
+                if b.x < LANE_X:
+                    sp = b.speed
+                    if sp > MAX_SPEED:
+                        b.vx *= MAX_SPEED / sp
+                        b.vy *= MAX_SPEED / sp
+                self._sensors(b, py)
+            if len(field) > 1:
+                self._collide_balls()
+        for b, (px, py) in zip(field, prev):
+            b.vx *= DRAG
+            b.vy *= DRAG
+            self._ball_search(b, px, py)
+
+    def _ball_search(self, b, px, py):
+        """Free a ball resting somewhere other than a raised flipper."""
+        if b.state != "field":
+            return
+        cradled = b.on_flipper and self.flippers[b.on_flipper].active
+        if abs(b.x - px) + abs(b.y - py) < 0.05 and not cradled:
+            b.still += 1
+            if b.still > FPS * 2:
+                b.still = 0
+                b.vx += self.rng.choice((-1, 1)) * 1.2
+                b.vy -= 1.5
+                self.shake = 3
+        else:
+            b.still = 0
+
+    # --- frame update -------------------------------------------------------------
 
     def update(self, flip_l=False, flip_r=False):
         self.impact = self._pending_impact
         self._pending_impact = 0.0
         if self.game_over:
+            self.over_timer += 1
+            self._tick_effects()
             return
         self.tick += 1
+        if self.tilt:
+            flip_l = flip_r = False
+        for side, on in (("L", flip_l), ("R", flip_r)):
+            if on and not self.prev_flip[side]:
+                self._lane_change(side)
+            self.prev_flip[side] = on
+            self.flippers[side].active = on
+
+        self._physics()
+
+        for b in self.balls:
+            if b.saucer_cd > 0:
+                b.saucer_cd -= 1
+            if b.state == "field" and b.x > LANE_X and b.y >= DOCK_Y and b.vy > 0:
+                b.state = "plunger"
+                b.x, b.y, b.vx, b.vy = LANE_BALL_X, DOCK_Y, 0.0, 0.0
+                b.orbit_until = 0
+                b.lanes_inside = set()
+            if b.state == "field" and b.skill and b.y > 70:
+                b.skill = False
+        for b in [x for x in self.balls if x.state == "held"]:
+            b.held -= 1
+            if b.held <= 0:
+                self._release_saucer(b)
+
+        self._autoplunge()
+        self._drains()
+        self._timers()
+        self._tick_effects()
+        self._camera()
+
+    def _lane_change(self, side):
+        lit = self.top_lit
+        self.top_lit = lit[1:] + lit[:1] if side == "L" else lit[-1:] + lit[:-1]
+
+    def _autoplunge(self):
+        if self.autoplunge_cd > 0:
+            self.autoplunge_cd -= 1
+            return
+        if self.autoplunge <= 0:
+            return
+        lane = self.plunger_ball()
+        if lane is None:
+            b = Ball()
+            b.auto = True
+            self.balls.append(b)
+            self.autoplunge_cd = FPS // 3
+        elif lane.auto:
+            self._launch(lane, PLUNGER_MAX * self.rng.uniform(0.9, 1.0))
+            self.autoplunge -= 1
+            self.autoplunge_cd = FPS
+
+    def _drains(self):
+        for b in [x for x in self.balls if x.state == "field" and x.y > DRAIN_Y and x.x < LANE_X]:
+            self.balls.remove(b)
+            self.drains.append((b.x, b.y))
+            self._bump(0.6)
+        if self.multiball and len(self.balls) + self.autoplunge <= 1:
+            self.multiball = False
+            if self.balls:
+                self._show("MULTIBALL OVER", LOCK_ON)
+        if self.balls or self.autoplunge:
+            return
+        if self.ball_save > 0 and not self.tilt:
+            self._show("BALL SAVED", SHOOT_AGAIN)
+            self.balls.append(Ball())
+            self.ball_save = 0
+            return
+        if not self.tilt:
+            bonus = self.bonus_units * 100 * self.bonus_mult
+            if bonus:
+                self.score += bonus
+                self._show("BONUS %d" % bonus, SCORE_COLOR, FPS * 2)
+        self.bonus_units = 0
+        self.bonus_mult = 1
+        self.tilt = False
+        self.nudges = 0
+        self.balls_left -= 1
+        if self.balls_left <= 0:
+            self.game_over = True
+            self._show(None, SCORE_COLOR, 0)
+            return
+        self.ball_number += 1
+        self._new_ball()
+
+    def _raise_targets(self):
+        self.raise_pending = True
+        self._try_raise()
+
+    def _try_raise(self):
+        # A target must not pop up through a ball sitting on its line.
+        clear = R + WALL_HALF + 0.3
+        for i, x in enumerate(TARGET_XS):
+            if self.targets_up[i]:
+                continue
+            if all(abs(b.x - x) > TARGET_HALF + clear or abs(b.y - TARGET_Y) > clear + 1.0
+                   for b in self.balls if b.state == "field"):
+                self.targets_up[i] = True
+        self.raise_pending = not all(self.targets_up)
+
+    def _timers(self):
+        if self.ball_save > 0 and self.field_balls():
+            self.ball_save -= 1
+        if self.raise_pending:
+            self._try_raise()
+        if self.target_reset > 0:
+            self.target_reset -= 1
+            if self.target_reset == 0:
+                self._raise_targets()
+        if self.nudge_timer > 0:
+            self.nudge_timer -= 1
+            if self.nudge_timer == 0 and self.nudges > 0 and not self.tilt:
+                self.nudges -= 1
+                self.nudge_timer = NUDGE_DECAY if self.nudges else 0
+        for arr in (self.bumper_flash, self.sling_flash, self.sling_cd):
+            for i, v in enumerate(arr):
+                if v > 0:
+                    arr[i] = v - 1
+        if self.kick_flash > 0:
+            self.kick_flash -= 1
+        if self.spinner_speed > 0:
+            before = int(self.spinner_angle / math.pi)
+            self.spinner_angle += self.spinner_speed
+            if int(self.spinner_angle / math.pi) != before:
+                self._add(SPINNER_PTS)
+            self.spinner_speed *= 0.95
+            if self.spinner_speed < 0.03:
+                self.spinner_speed = 0.0
+
+    def _tick_effects(self):
         if self.banner_timer > 0:
             self.banner_timer -= 1
-        if self.kickback_flash > 0:
-            self.kickback_flash -= 1
-        if self.lock_cooldown > 0:
-            self.lock_cooldown -= 1
-
-        # Tilt: kill flip inputs and count down the penalty window
-        if self.tilt:
-            self.tilt_timer -= 1
-            if self.tilt_timer <= 0:
-                self.tilt = False
-                self.nudge_count = 0
-            flip_l = flip_r = False  # flippers dead during tilt
-
-        if self.orbit_flash > 0:
-            self.orbit_flash -= 1
-
-        self.flip_l.set_active(flip_l)
-        self.flip_r.set_active(flip_r)
-        self.flip_l.update()
-        self.flip_r.update()
-
-        # Walls + flippers run inside every 2px sub-step (via callback).
-        # Bumpers/slings/targets/rollovers/spinner stay per-frame.
-        for b in self.balls:
-            b.sub_px = b.x
-            b.sub_py = b.y
-            if b.active and not b.in_plunger:
-                b.update(lambda bb=b: self._step_collide(bb))
-            else:
-                b.update(None)
-
-        for b in self.balls:
-            if b.active and not b.in_plunger:
-                self._collide_bumpers(b)
-                self._collide_slingshots(b)
-                self._collide_targets(b)
-                self._collide_rollovers(b)
-                self._collide_spinner(b)
-                self._collide_orbit(b)
-                self._collide_lock(b)
-                self._kickback_check(b)
-                # Bumper/sling push-outs happen AFTER the substep wall
-                # checks; one more wall pass fixes any penetration.
-                self._collide_walls(b)
-
-        # Drains: during multiball a drained ball is simply removed; the
-        # last ball uses the ball-save / bonus-tally / game-over rules.
-        for b in [x for x in self.balls
-                  if x.active and not x.in_plunger and x.is_drained()]:
-            if len(self.balls) > 1:
-                self.balls.remove(b)
-                self.impact = max(self.impact, 0.4)
-                if len(self.balls) == 1:
-                    self._show_banner_text("MULTIBALL OVER", LOCK_COLOR)
-            else:
-                self.impact = max(self.impact, 0.6)
-                if self.ball_save_timer > 0:
-                    b.reset_to_plunger()
-                    self.ball_save_timer = 0
-                else:
-                    self._award_end_of_ball_bonus()
-                    self.balls_left -= 1
-                    if self.balls_left <= 0:
-                        self.game_over = True
-                        b.active = False
-                    else:
-                        b.reset_to_plunger()
-                        self.ball_save_timer = FPS * 3
-                        self.nudge_count = 0
-                        self.tilt = False
-                        self.tilt_timer = 0
-
-        if self.ball_save_timer > 0:
-            self.ball_save_timer -= 1
-        for i in range(len(self.bumper_flash)):
-            if self.bumper_flash[i] > 0:
-                self.bumper_flash[i] -= 1
-        for i in range(len(self.sling_flash)):
-            if self.sling_flash[i] > 0:
-                self.sling_flash[i] -= 1
-        if self.spinner_spinning > 0:
-            self.spinner_angle += 0.5
-            self.spinner_spinning -= 1
-
-        # Update particles
+        if self.shake > 0:
+            self.shake -= 1
         self.particles = [p for p in self.particles if p.update()]
 
-        # Camera follows the most urgent ball: the field ball closest to
-        # the drain (max y). Falls back to the primary/plunger ball.
-        cam_ball = None
-        for b in self.balls:
-            if b.active and not b.in_plunger and (cam_ball is None or b.y > cam_ball.y):
-                cam_ball = b
-        if cam_ball is None:
-            cam_ball = self.ball
-        if cam_ball.active:
-            # Look-ahead: bias the camera toward the direction of travel so
-            # the player sees where the ball is going, not where it has been.
-            look_x = max(-12.0, min(12.0, cam_ball.vx * 3.0))
-            look_y = max(-16.0, min(16.0, cam_ball.vy * 3.0))
-            target_cx = cam_ball.x + look_x - DISPLAY_W / 2
-            target_cy = cam_ball.y + look_y - DISPLAY_H / 2
-            target_cx = max(0, min(PF_W - DISPLAY_W, target_cx))
-            target_cy = max(0, min(PF_H - DISPLAY_H, target_cy))
-            # Faster lerp + minimum catch-up speed ensures ball stays in view
-            dx = target_cx - self.cam_x
-            dy = target_cy - self.cam_y
-            # Lerp 25% per frame, but also enforce minimum speed of 2px/frame
-            move_x = dx * 0.25
-            move_y = dy * 0.25
-            if abs(dx) > 2:
-                move_x = max(abs(move_x), 2.0) * (1 if dx > 0 else -1)
-            if abs(dy) > 2:
-                move_y = max(abs(move_y), 2.0) * (1 if dy > 0 else -1)
-            # If ball is near edge of viewport, snap harder
-            ball_screen_x = cam_ball.x - self.cam_x
-            ball_screen_y = cam_ball.y - self.cam_y
-            if ball_screen_x < 10 or ball_screen_x > DISPLAY_W - 10:
-                move_x = dx * 0.5
-            if ball_screen_y < 10 or ball_screen_y > DISPLAY_H - 10:
-                move_y = dy * 0.5
-            self.cam_x += move_x
-            self.cam_y += move_y
-            self.cam_x = max(0, min(PF_W - DISPLAY_W, self.cam_x))
-            self.cam_y = max(0, min(PF_H - DISPLAY_H, self.cam_y))
-
-    def charge_plunger(self):
-        if self.ball.in_plunger:
-            self.plunger_power = min(PLUNGER_MAX, self.plunger_power + 0.2)
-            self.plunger_charging = True
-
-    def release_plunger(self):
-        if self.ball.in_plunger and self.plunger_power > 0.5:
-            self.ball.launch(self.plunger_power)
-            self.ball_save_timer = FPS * 3
-        self.plunger_power = 0.0
-        self.plunger_charging = False
-
-    def nudge(self, dx, dy):
-        """Apply a nudge impulse; counts toward the per-ball TILT limit."""
-        field = [b for b in self.balls if b.active and not b.in_plunger]
-        if self.game_over or self.tilt or not field:
+    def _camera(self):
+        live = [b for b in self.balls if b.state != "held"]
+        if not live:
             return
-        self.nudge_count += 1
-        if self.nudge_count >= TILT_LIMIT:
-            self.tilt = True
-            self.tilt_timer = FPS * 3
-            self.impact = max(self.impact, 1.0)
-            self._pending_impact = 1.0
-            logger.debug("Pinball TILT after %d nudges", self.nudge_count)
-            return
-        for b in field:
-            b.vx += dx * NUDGE_POWER
-            b.vy += dy * NUDGE_POWER
+        b = max(live, key=lambda x: x.y)
+        look = max(-12.0, min(12.0, b.vy * 3.0))
+        target = b.y + look - VIEW * 0.55
+        target = max(0.0, min(PF_H - VIEW, target))
+        self.cam_y += (target - self.cam_y) * 0.22
+        lo, hi = b.y - VIEW + 8, b.y - 10   # keep the ball on screen, below the HUD
+        self.cam_y = max(lo, min(hi, self.cam_y))
+        self.cam_y = float(max(0.0, min(PF_H - VIEW, self.cam_y)))
+
+    # --- rendering ------------------------------------------------------------------
 
     def draw(self):
-        cx = max(0, min(PF_W - DISPLAY_W, int(self.cam_x)))
-        cy = max(0, min(PF_H - DISPLAY_H, int(self.cam_y)))
-        # Static layer (gradient/walls/rails/drain) is pre-rendered; a single
-        # crop replaces ~30 primitive calls per frame.
-        image = self._bg.crop((cx, cy, cx + DISPLAY_W, cy + DISPLAY_H))
-        draw = ImageDraw.Draw(image)
-
-        def sx(x):
-            return int(x - cx)
-
-        def sy(y):
-            return int(y - cy)
-
-        def vis(x, y, m=15):
-            return -m < sx(x) < DISPLAY_W + m and -m < sy(y) < DISPLAY_H + m
-
-        # Bumpers
-        for i, (bx, by, br) in enumerate(BUMPERS):
-            if vis(bx, by, br + 12):
-                s_x, s_y = sx(bx), sy(by)
-                flash = self.bumper_flash[i]
-                if flash > 0:
-                    # Expanding shockwave ring that fades as it grows
-                    ring_r = br + (8 - flash) + 1
-                    a = flash / 8.0
-                    draw.ellipse([(s_x - ring_r, s_y - ring_r),
-                                  (s_x + ring_r, s_y + ring_r)],
-                                 outline=(int(255 * a), int(220 * a),
-                                          int(90 * a)))
-                draw.ellipse([(s_x - br, s_y - br), (s_x + br, s_y + br)],
-                             outline=BUMPER_FLASH if flash else BUMPER_RING)
-                cr = br - 3
-                draw.ellipse([(s_x - cr, s_y - cr), (s_x + cr, s_y + cr)],
-                             fill=BUMPER_FLASH if flash else BUMPER_CAP)
-                # Specular highlight on the cap dome
-                draw.point((s_x - 2, s_y - 2),
-                           fill=(255, 255, 255) if flash else (255, 170, 170))
-
-        # Slingshots
-        for i, sl in enumerate(SLINGSHOTS):
-            p1, p2 = sl["p1"], sl["p2"]
-            if vis(p1[0], p1[1]) or vis(p2[0], p2[1]):
-                flashing = self.sling_flash[i] > 0
-                c = SLING_FLASH if flashing else SLING_COLOR
-                # Filled kicker triangle: rubber face + apex tucked inward
-                # (opposite the kick normal), like a real slingshot body.
-                apex_x = (p1[0] + p2[0]) / 2 - sl["nx"] * 5
-                apex_y = (p1[1] + p2[1]) / 2 - sl["ny"] * 5
-                draw.polygon([(sx(p1[0]), sy(p1[1])),
-                              (sx(p2[0]), sy(p2[1])),
-                              (sx(apex_x), sy(apex_y))],
-                             fill=(90, 210, 115) if flashing else (18, 85, 38),
-                             outline=c)
-
-        # Targets
-        for i, (tx, ty, tw, th) in enumerate(ALL_TARGETS):
-            if vis(tx, ty):
-                c = TARGET_UP if self.target_states[i] else TARGET_DOWN
-                draw.rectangle([(sx(tx) - tw // 2, sy(ty) - th // 2),
-                                (sx(tx) + tw // 2, sy(ty) + th // 2)], fill=c)
-
-        # Rollovers
-        for i, (rx, ry) in enumerate(ALL_ROLLOVERS):
-            if vis(rx, ry):
-                if self.rollover_states[i]:
-                    # Lit lamp: filled and gently pulsing
-                    pulse = 0.7 + 0.3 * math.sin(self.tick * 0.3 + i)
-                    c = (int(100 * pulse), int(200 * pulse), int(255 * pulse))
-                    draw.ellipse([(sx(rx) - 3, sy(ry) - 3),
-                                  (sx(rx) + 3, sy(ry) + 3)],
-                                 fill=(15, 45, 75), outline=c)
-                    draw.point((sx(rx), sy(ry)), fill=c)
-                else:
-                    draw.ellipse([(sx(rx) - 3, sy(ry) - 3),
-                                  (sx(rx) + 3, sy(ry) + 3)],
-                                 outline=ROLLOVER_OFF)
-
-        # Spinner
-        sp_x, sp_y = SPINNER_POS
-        if vis(sp_x, sp_y):
-            angle = self.spinner_angle
-            ddx = int(5 * math.cos(angle))
-            ddy = int(2 * math.sin(angle))
-            draw.line([(sx(sp_x) - ddx, sy(sp_y) - ddy),
-                       (sx(sp_x) + ddx, sy(sp_y) + ddy)], fill=SPINNER_COLOR)
-
-        # Orbit arrows (bright purple while an orbit is in flight)
-        _orbit_c = (180, 100, 255) if self.orbit_active else ORBIT_COLOR
-        for ox, oy in [ORBIT_ENTRY_L, ORBIT_EXIT_R]:
-            if vis(ox, oy):
-                draw.polygon([(sx(ox), sy(oy) - 3), (sx(ox) - 2, sy(oy) + 2),
-                              (sx(ox) + 2, sy(oy) + 2)], fill=_orbit_c)
-
-        # Flippers
-        for flip in [self.flip_l, self.flip_r]:
-            if vis(flip.px, flip.py, 25):
-                tip = flip.get_tip()
-                # Tapered wedge: thick at the pivot, thin at the tip
-                pxn = -math.sin(flip.angle)
-                pyn = math.cos(flip.angle)
-                draw.polygon([
-                    (sx(flip.px + pxn * 2), sy(flip.py + pyn * 2)),
-                    (sx(tip[0] + pxn), sy(tip[1] + pyn)),
-                    (sx(tip[0] - pxn), sy(tip[1] - pyn)),
-                    (sx(flip.px - pxn * 2), sy(flip.py - pyn * 2)),
-                ], fill=FLIPPER_COLOR)
-                draw.ellipse([(sx(flip.px) - 2, sy(flip.py) - 2),
-                              (sx(flip.px) + 2, sy(flip.py) + 2)],
-                             fill=(150, 150, 185), outline=FLIPPER_COLOR)
-
-        # Plunger
-        if vis(PLUNGER_LANE_X, PF_H - 50):
-            p_sx = sx(PLUNGER_LANE_X)
-            p_top = sy(PF_H - 50 + int(self.plunger_power * 3))
-            p_bot = sy(PF_H - 30)
-            draw.rectangle([(p_sx - 2, p_top), (p_sx + 2, p_bot)], fill=PLUNGER_COLOR)
-            if self.plunger_charging:
-                pwr_pct = self.plunger_power / PLUNGER_MAX
-                bar_h = int(pwr_pct * 20)
-                draw.rectangle([(p_sx + 4, p_bot - bar_h), (p_sx + 5, p_bot)], fill=POWER_COLOR)
-
-        # Lock saucer: ring pulses pink while a lock is available
-        lx, ly = LOCK_POS
-        if vis(lx, ly, LOCK_RADIUS + 4):
-            lockable = self.locked < 2 or len(self.balls) == 1
-            pulse = 0.6 + 0.4 * math.sin(self.tick * 0.25)
-            ring = (tuple(int(ch * pulse) for ch in LOCK_COLOR)
-                    if lockable else (70, 40, 60))
-            draw.ellipse([(sx(lx) - LOCK_RADIUS, sy(ly) - LOCK_RADIUS),
-                          (sx(lx) + LOCK_RADIUS, sy(ly) + LOCK_RADIUS)],
-                         fill=(20, 8, 16), outline=ring)
-            for k in range(self.locked):
-                draw.point((sx(lx) - 2 + k * 4, sy(ly)), fill=LOCK_COLOR)
-
-        # Kickback indicator: lit bar in the left outlane while armed
-        if vis(12, FLIP_Y + 18, 20):
-            if self.kickback_flash > 0:
-                draw.rectangle([(sx(10), sy(FLIP_Y + 10)),
-                                (sx(13), sy(FLIP_Y + 26))], fill=(255, 255, 255))
-            elif self.kickback:
-                pulse = 0.5 + 0.5 * math.sin(self.tick * 0.2)
-                c = tuple(int(ch * pulse) for ch in KICKBACK_COLOR)
-                draw.rectangle([(sx(10), sy(FLIP_Y + 10)),
-                                (sx(12), sy(FLIP_Y + 26))], fill=c)
-
-        # Ball trails (fading dots behind each ball)
-        trail_colors = [(180, 180, 190), (130, 130, 140), (80, 80, 90),
-                        (50, 50, 60), (30, 30, 40), (15, 15, 20)]
-        for bl in self.balls:
-            if not (bl.active and bl.trail):
-                continue
-            for i, (tx, ty) in enumerate(bl.trail):
-                t_sx, t_sy = sx(tx), sy(ty)
-                if 0 <= t_sx < DISPLAY_W and 0 <= t_sy < DISPLAY_H:
-                    ci = min(i, len(trail_colors) - 1)
-                    draw.point((t_sx, t_sy), fill=trail_colors[ci])
-
-        # Balls
-        for bl in self.balls:
-            if not bl.active:
-                continue
-            b_sx, b_sy = sx(bl.x), sy(bl.y)
-            if -5 < b_sx < DISPLAY_W + 5 and -5 < b_sy < DISPLAY_H + 5:
-                spd = math.sqrt(bl.vx ** 2 + bl.vy ** 2)
-                if spd > 4.5:
-                    # Faint halo when the ball is really moving
-                    g = min(1.0, (spd - 4.5) / 4.0)
-                    draw.ellipse([(b_sx - BALL_RADIUS - 1, b_sy - BALL_RADIUS - 1),
-                                  (b_sx + BALL_RADIUS + 1, b_sy + BALL_RADIUS + 1)],
-                                 outline=(30 + int(70 * g), 30 + int(70 * g),
-                                          35 + int(85 * g)))
-                draw.ellipse([(b_sx - BALL_RADIUS, b_sy - BALL_RADIUS),
-                              (b_sx + BALL_RADIUS, b_sy + BALL_RADIUS)], fill=BALL_COLOR)
-                draw.point((b_sx - 1, b_sy - 1), fill=BALL_SHINE)
-
-        # Particles (sparks from bumpers/slings)
-        for p in self.particles:
-            p_sx, p_sy = sx(p.x), sy(p.y)
-            if 0 <= p_sx < DISPLAY_W and 0 <= p_sy < DISPLAY_H:
-                alpha = p.life / 10.0
-                c = (int(p.color[0] * alpha), int(p.color[1] * alpha), int(p.color[2] * alpha))
-                draw.point((p_sx, p_sy), fill=c)
-
-        # HUD
-        score_s = str(self.score)
-        sw = _text_width(score_s, scale=1, spacing=1)
-        draw.rectangle([(0, 0), (sw + 3, 8)], fill=(0, 0, 0))
-        draw.line([(0, 9), (sw + 3, 9)], fill=(90, 70, 20))
-        _draw_text(draw, score_s, 2, 1, SCORE_COLOR, scale=1, spacing=1)
-
-        for i in range(self.balls_left):
-            draw.ellipse([(DISPLAY_W - 6 - i * 6, 2), (DISPLAY_W - 3 - i * 6, 5)],
-                         fill=BALL_COLOR)
-
-        if self.bonus_mult > 1:
-            _draw_text(draw, f"x{self.bonus_mult}", 2, DISPLAY_H - 8,
-                       (200, 100, 255), scale=1, spacing=0)
-
-        if self.ball_save_timer > 0 and self.tick % 10 < 6:
-            _draw_text(draw, "SAVE", DISPLAY_W - 22, DISPLAY_H - 8,
-                       (100, 255, 100), scale=1, spacing=0)
-
-        # TILT indicator: flashing red banner when nudge limit exceeded
-        if self.tilt and self.tick % 6 < 4:
-            tw = _text_width("TILT", scale=1, spacing=0)
-            draw.rectangle([(DISPLAY_W // 2 - tw // 2 - 1, 24),
-                            (DISPLAY_W // 2 + tw // 2 + 1, 33)], fill=(80, 0, 0))
-            _draw_text(draw, "TILT", DISPLAY_W // 2 - tw // 2, 25,
-                       (255, 60, 60), scale=1, spacing=0)
-
-        # Event banner (LOCK / MULTIBALL / BONUS / KICKBACK), fading out
-        if self.banner_timer > 0 and self.banner_text:
-            a = min(1.0, self.banner_timer / (FPS * 0.75))
-            c = tuple(int(ch * a) for ch in self.banner_color)
-            tw = _text_width(self.banner_text, scale=1, spacing=0)
-            _draw_text(draw, self.banner_text, DISPLAY_W // 2 - tw // 2, 20,
-                       c, scale=1, spacing=0)
-
-        # ORBIT! flash on completion (fades over 25 frames)
-        if self.orbit_flash > 0:
-            alpha = self.orbit_flash / 25.0
-            c = (int(180 * alpha), int(100 * alpha), int(255 * alpha))
-            tw = _text_width("ORBIT!", scale=1, spacing=0)
-            _draw_text(draw, "ORBIT!", DISPLAY_W // 2 - tw // 2, 12,
-                       c, scale=1, spacing=0)
-
-        return image
+        return render(self)
 
 
 # ---------------------------------------------------------------------------
-# Demo (AI)
+# Rendering
 # ---------------------------------------------------------------------------
 
-def _run_demo(matrix, duration, start_time):
-    game = PinballGame()
-    game.plunger_power = PLUNGER_MAX * 0.95
-    game.release_plunger()
-
-    stall_frames = 0
-    STALL_LIMIT = FPS * 2  # frames at near-zero speed before recovery impulse
-
-    while time.time() - start_time < duration:
-        if should_stop():
+def _blend(px, x, y, color, a, w=PF_W, h=VIEW):
+    if 0 <= x < w and 0 <= y < h and a > 0:
+        if a >= 1:
+            px[x, y] = color
             return
-        frame_start = time.time()
+        r, g, b = px[x, y]
+        px[x, y] = (int(r + (color[0] - r) * a), int(g + (color[1] - g) * a),
+                    int(b + (color[2] - b) * a))
 
-        fl, fr = False, False
-        field = [x for x in game.balls if x.active and not x.in_plunger]
+
+def _capsule(px, x1, y1, r1, x2, y2, r2, color, h=VIEW):
+    """Anti-aliased tapered capsule (a disc when both ends coincide)."""
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    rmax = max(r1, r2) + 1
+    for iy in range(int(math.floor(min(y1, y2) - rmax)), int(math.ceil(max(y1, y2) + rmax)) + 1):
+        if not 0 <= iy < h:
+            continue
+        for ix in range(int(math.floor(min(x1, x2) - rmax)), int(math.ceil(max(x1, x2) + rmax)) + 1):
+            cx, cy = ix + 0.5, iy + 0.5
+            t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((cx - x1) * dx + (cy - y1) * dy) / l2))
+            dist = math.hypot(cx - (x1 + t * dx), cy - (y1 + t * dy)) - (r1 + (r2 - r1) * t)
+            _blend(px, ix, iy, color, 0.5 - dist, h=h)
+
+
+def _lerp(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _dim(c, f):
+    return tuple(int(v * f) for v in c)
+
+
+def _render_static():
+    img = Image.new("RGB", (PF_W, PF_H))
+    d = ImageDraw.Draw(img)
+    for y in range(PF_H):
+        d.line([(0, y), (PF_W - 1, y)], fill=_lerp(BG_TOP, BG_BOTTOM, y / PF_H))
+    px = img.load()
+    # Arrow inserts pointing at the shots
+    for x0, y0, col in ((5, 76, LOCK_ON), (29, 98, TARGET_ON), (48, 74, LOCK_ON), (29, 124, LANE_ON)):
+        for k in range(4):
+            d.line([(x0 - k, y0 + k), (x0 + k, y0 + k)], fill=_dim(col, 0.18))
+    d.ellipse([SAUCER[0] - 3, SAUCER[1] - 3, SAUCER[0] + 3, SAUCER[1] + 3], fill=SAUCER_COLOR)
+    d.ellipse([SAUCER[0] - 1.5, SAUCER[1] - 1.5, SAUCER[0] + 1.5, SAUCER[1] + 1.5], fill=(10, 6, 16))
+    for c in COLLIDERS:
+        if c[0] == SEG:
+            tag = c[6]
+            if tag is not None and tag[0] == "target":
+                continue
+            col = RUBBER if (tag is not None and tag[0] == "sling") else WALL
+            d.line([(c[1], c[2]), (c[3], c[4])], fill=col)
+    for x, y, r in POSTS:
+        _capsule(px, x, y, r, x, y, r, (200, 40, 40), h=PF_H)
+        _capsule(px, x, y, r - 0.8, x, y, r - 0.8, (240, 90, 80), h=PF_H)
+    d.line([(1, ARCH_C[1]), (1, PF_H)], fill=WALL_HI)
+    d.rectangle([(LANE_X + 1, DOCK_Y + 3), (61, PF_H - 1)], fill=APRON)
+    # Apron under the flippers
+    d.polygon([(2, PF_H - 1), (2, 172), (16, 182), (42, 182), (56, 172), (56, PF_H - 1)], fill=APRON)
+    d.line([(16, 182), (42, 182)], fill=WALL)
+    return img
+
+
+_STATIC = None
+
+
+def _static():
+    global _STATIC
+    if _STATIC is None:
+        _STATIC = _render_static()
+    return _STATIC
+
+
+def _digits(px, text, x, y, color):
+    for ch in text:
+        rows = DIGITS.get(ch)
+        if rows is not None:
+            for ri, bits in enumerate(rows):
+                for ci in range(3):
+                    if bits & (1 << (2 - ci)):
+                        _blend(px, x + ci, y + ri, color, 1)
+        x += 4
+    return x
+
+
+def _lamp(px, x, y, on, color, oy, blink=False, tick=0):
+    if blink and (tick // 5) % 2:
+        on = False
+    c = color if on else _dim(color, 0.22)
+    _capsule(px, x, y + oy, 1.0, x, y + oy, 1.0, c)
+
+
+def render(game):
+    cam = int(round(game.cam_y))
+    if game.shake:
+        cam += (1 if game.shake % 2 else -1)
+    cam = max(0, min(PF_H - VIEW, cam))
+    img = _static().crop((0, cam, PF_W, cam + VIEW))
+    px = img.load()
+    d = ImageDraw.Draw(img)
+    oy = -cam
+    t = game.tick
+
+    for i, (x, y) in enumerate(TOP_LANES):
+        _lamp(px, x, y + 7, game.top_lit[i], LANE_ON, oy,
+              blink=any(b.skill for b in game.balls if b.state != "held") and i == game.skill_lane, tick=t)
+    for i, (x, y) in enumerate(BOTTOM_LANES):
+        _lamp(px, x, y + 6, game.bottom_lit[i], LANE_ON, oy)
+    _lamp(px, 3.5, 166, game.kickback, KICKBACK_ON, oy, blink=game.kick_flash > 0, tick=t)
+    _lamp(px, SAUCER[0], SAUCER[1] + 9, game.lock_lit or game.multiball, LOCK_ON, oy,
+          blink=game.lock_lit, tick=t)
+    for k in range(2):
+        _lamp(px, SAUCER[0] - 3 + k * 6, SAUCER[1] + 13, game.locked > k, LOCK_ON, oy)
+    for k in range(4):
+        _lamp(px, 23 + k * 4, 132, game.bonus_mult >= k + 2, SCORE_COLOR, oy)
+    _lamp(px, 29, 163, game.ball_save > 0, SHOOT_AGAIN, oy, blink=game.ball_save < FPS * 2, tick=t)
+    for k in range(min(game.orbits, 5)):
+        _lamp(px, 5, 66 + k * 3, True, (190, 120, 255), oy)
+
+    for i, x in enumerate(TARGET_XS):
+        col = TARGET_ON if game.targets_up[i] else TARGET_OFF
+        x0, x1 = x - TARGET_HALF, x + TARGET_HALF
+        d.line([(x0, _target_y(x0) + oy), (x1, _target_y(x1) + oy)], fill=col)
+        if game.targets_up[i]:
+            d.line([(x0 + 1, _target_y(x0) + oy + 1), (x1 - 1, _target_y(x1) + oy + 1)],
+                   fill=_dim(col, 0.45))
+
+    for i, (x, y, r) in enumerate(BUMPERS):
+        if not -6 < y + oy < VIEW + 6:
+            continue
+        flash = game.bumper_flash[i] > 0
+        _capsule(px, x, y + oy, r, x, y + oy, r, BUMPER_FLASH if flash else _dim(BUMPER_CAPS[i], 0.55))
+        _capsule(px, x, y + oy, r - 1.3, x, y + oy, r - 1.3, BUMPER_FLASH if flash else BUMPER_CAPS[i])
+        _blend(px, int(x - 1), int(y + oy - 1), (255, 255, 255), 0.7)
+
+    for i, (a, _, c) in enumerate(SLINGS):
+        if game.sling_flash[i]:
+            d.line([(a[0], a[1] + oy), (c[0], c[1] + oy)], fill=(255, 255, 150))
+
+    w = abs(math.cos(game.spinner_angle)) * 3.5
+    cx = (1 + SPINNER_X1) / 2
+    d.line([(cx - w, SPINNER_Y + oy), (cx + w, SPINNER_Y + oy)], fill=SPINNER_COLOR)
+    d.point([(cx - 3.5, SPINNER_Y + oy), (cx + 3.5, SPINNER_Y + oy)], fill=WALL)
+
+    pb = game.plunger_ball()
+    spring_top = DOCK_Y + R + 1 + (game.plunger_power / PLUNGER_MAX) * 3
+    for yy in range(int(spring_top), PF_H - 1):
+        if (yy - int(spring_top)) % 2 == 0:
+            _blend(px, LANE_X + 1, yy + oy, (200, 160, 80), 1)
+            _blend(px, LANE_X + 4, yy + oy, (200, 160, 80), 1)
+    d.line([(LANE_X + 1, spring_top + oy), (LANE_X + 4, spring_top + oy)], fill=(230, 200, 120))
+    if pb is not None and game.plunger_power > 0:
+        frac = game.plunger_power / PLUNGER_MAX
+        top = int(DOCK_Y - 2 - frac * 20)
+        for yy in range(top, int(DOCK_Y) - 2):
+            _blend(px, LANE_X + 2, yy + oy, _lerp((60, 200, 60), (255, 40, 40), frac), 0.8)
+
+    for f in game.flippers.values():
+        tx, ty = f.tip()
+        col = FLIPPER if not game.tilt else (90, 90, 100)
+        _capsule(px, f.px, f.py + oy, FLIP_R0, tx, ty + oy, FLIP_R1, FLIPPER_RUBBER)
+        _capsule(px, f.px, f.py + oy, FLIP_R0 - 0.6, tx, ty + oy, FLIP_R1 - 0.5, col)
+
+    for b in game.balls:
+        if b.state == "held" and (b.held // 3) % 2:
+            continue
+        _capsule(px, b.x, b.y + oy, R, b.x, b.y + oy, R, BALL_COLOR)
+        _blend(px, int(b.x - 0.5), int(b.y + oy - 0.5), BALL_SHINE, 0.9)
+
+    for p in game.particles:
+        _blend(px, int(p.x), int(p.y + oy), p.color, min(1.0, p.life / 6))
+
+    _hud(game, img, px, d)
+    return img
+
+
+def _hud(game, img, px, d):
+    for y in range(7):
+        for x in range(PF_W):
+            r, g, b = px[x, y]
+            px[x, y] = (r // 4, g // 4, b // 4)
+    _digits(px, str(game.score), 1, 1, SCORE_COLOR)
+    x = PF_W - 2
+    for k in range(max(0, game.balls_left)):
+        _blend(px, x, 3, BALL_COLOR, 1)
+        _blend(px, x - 1, 3, BALL_COLOR, 0.6)
+        x -= 4
+    if game.multiball:
+        _digits(px, str(len(game.field_balls())), x - 3, 1, LOCK_ON)
+
+    if game.game_over:
+        for y in range(VIEW):
+            for x in range(PF_W):
+                r, g, b = px[x, y]
+                px[x, y] = (r // 3, g // 3, b // 3)
+        _center(d, "GAME", 16, (255, 80, 80))
+        _center(d, "OVER", 25, (255, 80, 80))
+        _center(d, str(game.score), 38, SCORE_COLOR)
+        hi = getattr(game, "high_score", 0)
+        if hi:
+            _center(d, "HI %d" % hi, 50, (140, 140, 170))
+    elif game.banner and game.banner_timer > 0:
+        text = game.banner
+        if _text_width(text) > PF_W - 2 and " " in text:
+            lines = text.split(" ", 1)
+        else:
+            lines = [text]
+        h = 9 * len(lines) + 2
+        y0 = 26 - h // 2
+        d.rectangle([(0, y0), (PF_W - 1, y0 + h)], fill=(0, 0, 0))
+        if (game.banner_timer // 4) % 4 != 0 or game.banner_timer > FPS:
+            for k, line in enumerate(lines):
+                _center(d, line, y0 + 2 + 9 * k, game.banner_color)
+
+
+def _center(d, text, y, color):
+    _draw_text(d, text, max(0, (PF_W - _text_width(text)) // 2), y, color)
+
+
+# ---------------------------------------------------------------------------
+# Demo autopilot
+# ---------------------------------------------------------------------------
+
+AIM_WAITS = range(2, 20)
+
+
+def _cradled_game(side):
+    g = PinballGame(random.Random(0))
+    f = g.flippers[side]
+    b = Ball(f.px + (6 if side == "L" else -6), f.py - 12, state="field")
+    g.balls = [b]
+    for _ in range(FPS * 2):
+        g.update(side == "L", side == "R")
+    return g
+
+
+def _shot_outcome(g, side, wait):
+    for _ in range(wait):
+        g.update()
+    for i in range(FPS * 3):
+        g.update(side == "L" and i < 8, side == "R" and i < 8)
+        if g.orbits:
+            return "orbit"
+        if not all(g.targets_up):
+            return "target"
+        if any(b.state == "held" for b in g.balls):
+            return "saucer"
+        if any(g.top_lit):
+            return "lane"
+        if not g.balls:
+            return "drain"
+    return None
+
+
+def _plunge_lane(frac):
+    g = PinballGame(random.Random(0))
+    g.release_plunger(PLUNGER_MAX * frac)
+    for _ in range(FPS * 6):
+        g.update()
+        if any(g.top_lit):
+            return g.top_lit.index(True)
+    return None
+
+
+_AIM = None
+
+
+def aim_table():
+    """Shots the autopilot can make, found by playing them on this table.
+
+    Maps each flipper to {goal: [release frames]} for a ball cradled on it,
+    and "plunge" to {top lane: [power fractions]}. Measuring the shots rather
+    than hard-coding them keeps the demo aiming true when the layout changes.
+    """
+    global _AIM
+    if _AIM is None:
+        import copy
+        table = {}
+        for side in "LR":
+            base = _cradled_game(side)
+            goals = {}
+            for w in AIM_WAITS:
+                outcome = _shot_outcome(copy.deepcopy(base), side, w)
+                if outcome and outcome != "drain":
+                    goals.setdefault(outcome, []).append(w)
+            table[side] = goals
+        lanes = {}
+        for pct in range(84, 101):
+            lane = _plunge_lane(pct / 100)
+            if lane is not None:
+                lanes.setdefault(lane, []).append(pct / 100)
+        table["plunge"] = lanes
+        _AIM = table
+    return _AIM
+
+
+class _Side:
+    def __init__(self):
+        self.mode = "idle"
+        self.timer = 0
+        self.lead = 1
+        self.settle = 0
+        self.ball = None
+        self.roll_frac = 0.6
+
+
+class Autopilot:
+    """Plays like a person: timed flips, catches, cradles and aimed shots."""
+
+    MISS_CHANCE = 0.1
+
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        self.aim = aim_table()
+        self.sides = {"L": _Side(), "R": _Side()}
+        self.plunge_wait = None
+        self.plunge_target = 0.0
+        self.nudged_ball = None
+
+    @staticmethod
+    def _along(side, b):
+        """Ball position along the flipper from its pivot, in px."""
+        px = FLIP_L_PIVOT[0] if side == "L" else FLIP_R_PIVOT[0]
+        return (b.x - px) if side == "L" else (px - b.x)
+
+    @staticmethod
+    def _contact_y(along):
+        return FLIP_L_PIVOT[1] + max(0.0, along) * math.tan(FLIP_REST) - FLIP_R0 - R
+
+    def _plunger(self, game):
+        pb = game.plunger_ball()
+        if pb is None or pb.auto:
+            self.plunge_wait = None
+            return
+        if self.plunge_wait is None:
+            self.plunge_wait = self.rng.randint(FPS // 2, FPS + FPS // 2)
+            powers = self.aim["plunge"].get(game.skill_lane)
+            if powers and self.rng.random() < 0.6:
+                frac = self.rng.choice(powers)
+            else:
+                frac = self.rng.uniform(0.86, 1.0)
+            self.plunge_target = PLUNGER_MAX * frac
+        self.plunge_wait -= 1
+        if game.plunger_power < self.plunge_target:
+            game.charge_plunger()
+            game.plunger_power = min(game.plunger_power, self.plunge_target)
+        elif self.plunge_wait <= 0:
+            game.release_plunger()
+            self.plunge_wait = None
+
+    def control(self, game):
+        """Return (left, right) flipper states for this frame."""
+        self._plunger(game)
+        field = game.field_balls()
+        flips = [self._side(game, side, st, field) for side, st in self.sides.items()]
+        self._maybe_nudge(game, field)
+        return flips[0], flips[1]
+
+    def _goal(self, game):
+        if game.multiball or game.lock_lit:
+            return "saucer"
+        if self.rng.random() < 0.35:
+            return "orbit"
+        return self.rng.choice(("target", "target", "lane"))
+
+    def _release_frames(self, game, side):
+        options = self.aim[side].get(self._goal(game))
+        if options and self.rng.random() < 0.8:
+            return self.rng.choice(options)
+        return self.rng.choice(AIM_WAITS)
+
+    def _side(self, game, side, st, field):
+        if st.mode == "shot":
+            st.timer -= 1
+            if st.timer <= 0:
+                st.mode, st.timer = "cool", 4
+            return True
+        if st.mode == "drop":
+            st.timer -= 1
+            if st.timer <= 0:
+                st.mode, st.timer = "shot", 8
+                return True
+            return False
+        if st.mode == "cool":
+            st.timer -= 1
+            if st.timer <= 0:
+                st.mode = "idle"
+            return False
+        if st.mode in ("catch", "aim"):
+            return self._cradle(game, side, st, field)
+        return self._watch(game, side, st, field)
+
+    def _cradle(self, game, side, st, field):
+        b = st.ball
+        if b not in field or b.y < ZONE_TOP:
+            st.mode = "idle"
+            return False
+        st.timer -= 1
+        if st.mode == "catch":
+            st.settle = st.settle + 1 if (b.on_flipper == side and b.speed < 0.25) else 0
+            if st.settle > 8:
+                st.mode, st.timer = "aim", self.rng.randint(10, 40)
+            elif st.timer <= 0:
+                st.mode, st.timer = "shot", 8
+        elif st.timer <= 0:
+            st.mode, st.timer = "drop", self._release_frames(game, side)
+            return False
+        return True
+
+    def _watch(self, game, side, st, field):
+        best = None
         for b in field:
-            # Time the stroke to the ball: flip when contact is <= 3 frames
-            # out, so the arm is still swinging (full power) when it
-            # connects, instead of holding from 30 px away and batting the
-            # ball with an already-raised flipper.
-            if b.vy <= 0 or b.y > FLIP_Y + 5:
+            along = self._along(side, b)
+            if not -2.0 <= along <= FLIP_LEN + 1.5 or not ZONE_TOP < b.y < FLIP_L_PIVOT[1] + 6:
                 continue
-            frames_out = (FLIP_Y - 4 - b.y) / max(0.1, b.vy)
-            if frames_out > 3:
+            if b.on_flipper == side:
+                # Rolling down the lowered flipper: fire before it leaves the tip
+                if along > FLIP_LEN * st.roll_frac:
+                    best = (0.0, b)
                 continue
-            if b.x < PF_W / 2:
-                fl = True
-            else:
-                fr = True
-            if abs(b.x - PF_W / 2) < 15:
-                fl = fr = True
+            if b.vy <= 0.2:
+                continue
+            frames = (self._contact_y(along) - b.y) / b.vy
+            if best is None or frames < best[0]:
+                best = (frames, b)
+        if best is None:
+            st.lead = self.rng.choice((0, 1, 1, 2))
+            st.roll_frac = self.rng.uniform(0.35, 0.8)
+            return False
+        frames, b = best
+        if frames > st.lead + 1:
+            return False
+        st.ball = b
+        if self.rng.random() < self.MISS_CHANCE:
+            st.mode, st.timer = "cool", FPS // 2
+        elif b.speed < 4.5 and b.on_flipper is None and self.rng.random() < 0.5:
+            st.mode, st.timer, st.settle = "catch", FPS * 3, 0
+        else:
+            st.mode, st.timer = "shot", 8
+        return st.mode != "cool"
 
-        # Stall guard: nudge the balls if nothing has moved for 2 seconds
-        # so the demo doesn't freeze on a pocket.
-        if field:
-            if all(x.vx ** 2 + x.vy ** 2 < 0.02 for x in field):
-                stall_frames += 1
-                if stall_frames >= STALL_LIMIT:
-                    for x in field:
-                        x.vx += random.uniform(-1.2, 1.2)
-                        x.vy += random.uniform(-1.5, -0.5)
-                    stall_frames = 0
-            else:
-                stall_frames = 0
+    def _maybe_nudge(self, game, field):
+        for b in field:
+            if b is self.nudged_ball or game.nudges > 0:
+                continue
+            if 126 < b.y < 142 and b.vy > 0 and (b.x < OUTLANE_L + 1 or OUTLANE_R - 1 < b.x < LANE_X):
+                if self.rng.random() < 0.3:
+                    game.nudge(1 if b.x < PF_W / 2 else -1, -0.4)
+                self.nudged_ball = b
 
-        game.update(fl, fr)
 
-        if game.ball.in_plunger:
-            game.plunger_power = PLUNGER_MAX * random.uniform(0.88, 1.0)
-            game.release_plunger()
+ZONE_TOP = FLIP_L_PIVOT[1] - 34
 
+
+# ---------------------------------------------------------------------------
+# Loops
+# ---------------------------------------------------------------------------
+
+def _pace(start):
+    rest = 1.0 / FPS - (time.monotonic() - start)
+    return rest <= 0 or interruptible_sleep(rest)
+
+
+_session = None
+
+
+def _run_demo(matrix, duration):
+    global _session
+    if _session is None:
+        _session = {"game": PinballGame(), "pilot": Autopilot(), "hi": 0}
+    s = _session
+    deadline = time.time() + duration
+    while time.time() < deadline and not should_stop():
+        start = time.monotonic()
+        game = s["game"]
         if game.game_over:
-            show_banner(matrix, ["GAME OVER", f"{game.score}"],
-                        color=SCORE_COLOR, hold=2.0)
-            game = PinballGame()
-            game.plunger_power = PLUNGER_MAX * 0.95
-            game.release_plunger()
-
+            s["hi"] = max(s["hi"], game.score)
+            game.high_score = s["hi"]
+            if game.over_timer >= GAME_OVER_FRAMES:
+                s["game"], s["pilot"] = PinballGame(), Autopilot()
+                continue
+            game.update()
+        else:
+            game.update(*s["pilot"].control(game))
         matrix.SetImage(game.draw())
-        elapsed = time.time() - frame_start
-        if elapsed < FRAME_DUR:
-            time.sleep(FRAME_DUR - elapsed)
+        if not _pace(start):
+            break
 
 
-# ---------------------------------------------------------------------------
-# Interactive
-# ---------------------------------------------------------------------------
-
-def _run_interactive(matrix, controller, start_time):
-    from src.input.controller import wants_quit, Button, EventType
+def _run_interactive(matrix, controller):
+    from src.input.controller import Button, EventType, wants_quit
 
     game = PinballGame()
-    show_banner(matrix, ["PINBALL", "L/R:FLIP A:LAUNCH"], color=FLIPPER_COLOR, hold=1.5)
-
+    game._show("PINBALL", FLIPPER, FPS * 2)
     a_held = False
-
-    while True:
-        if should_stop():
-            return
-        frame_start = time.time()
+    while not should_stop():
+        start = time.monotonic()
         events = controller.poll_events()
         if wants_quit(controller):
             return
-
-        # Opposite held directions cancel in get_direction(), but both flippers must stay up.
         fl = controller.is_pressed(Button.LEFT)
         fr = controller.is_pressed(Button.RIGHT)
-
         for ev in events:
             if ev.type is EventType.PRESSED:
                 if ev.button is Button.A:
                     a_held = True
                 elif ev.button is Button.B:
-                    # Edge-triggered: one nudge per press, counted toward tilt
                     game.nudge(-1, 0)
                 elif ev.button is Button.UP:
-                    # Edge-triggered: one nudge per press, counted toward tilt
                     game.nudge(0, -1)
                 elif ev.button is Button.LEFT:
                     fl = True
                 elif ev.button is Button.RIGHT:
                     fr = True
-            elif ev.type is EventType.RELEASED:
-                if ev.button is Button.A:
-                    a_held = False
-                    game.release_plunger()
-
-        if a_held and game.ball.in_plunger:
+            elif ev.type is EventType.RELEASED and ev.button is Button.A:
+                a_held = False
+                game.release_plunger()
+        if a_held:
             game.charge_plunger()
-
         game.update(fl, fr)
-
-        # Haptics: game.update() aggregates the strongest impact this frame
-        # (bumpers, slings, flipper hits, kickback, tilt, drains).
         if game.impact > 0:
             safe_rumble(controller, game.impact, 80)
-
-        if game.game_over:
-            safe_rumble(controller, 0.5, 300)
-            show_banner(matrix, ["GAME OVER", f"{game.score}"], color=(255, 80, 80), hold=2.5)
+        matrix.SetImage(game.draw())
+        if game.game_over and game.over_timer >= GAME_OVER_FRAMES * 2 // 3:
+            return
+        if not _pace(start):
             return
 
-        matrix.SetImage(game.draw())
-        elapsed = time.time() - frame_start
-        if elapsed < FRAME_DUR:
-            time.sleep(FRAME_DUR - elapsed)
-
-
-# ---------------------------------------------------------------------------
-# Entry
-# ---------------------------------------------------------------------------
 
 def run(matrix, duration=60, controller=None):
-    """Run Pinball. controller=None -> AI demo, otherwise interactive."""
-    start_time = time.time()
+    """Run pinball: an autopilot demo, or a playable game with a controller."""
     try:
         if controller is None:
-            _run_demo(matrix, duration, start_time)
+            _run_demo(matrix, duration)
         else:
-            _run_interactive(matrix, controller, start_time)
+            _run_interactive(matrix, controller)
     except Exception as e:
         logger.error("Error in pinball: %s", e, exc_info=True)
     finally:

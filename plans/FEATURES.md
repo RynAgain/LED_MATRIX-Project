@@ -57,7 +57,7 @@
 - [x] Space Invaders (classic arcade shooter)
 - [x] Tanks (artillery combat)
 - [x] Tetris (AI-driven falling blocks)
-- [x] Pinball (Lost World-style scrolling table, 128x500 playfield)
+- [x] Pinball (vertically scrolling 64x192 table, rebuilt 2026-12-08)
 - [x] Missile Command (six cities, MIRV warheads, crosshair interceptors, chain explosions, wave bonuses, demo AI leads its targets)
 
 ### Original Displays (1 video + 2 utility)
@@ -437,6 +437,25 @@ Pinball correctness review (2026-10-08):
 - [x] Independent read-only diff review: no blocking findings.
 - [ ] Full repository suite is not green: 1,587 passed, 12 failed. Eleven existing input tests fail after simulator initialization (reproduced with original pinball); one sequence-sync test fails because the pre-existing local config omits zelda_woods. These unrelated files were left unchanged.
 
+
+## Pinball rebuild (2026-12-08)
+
+Replaced the patch-stacked table with a new module. Problems in the old code:
+- Slingshot kicks pushed balls through the plunger-lane wall (167 crossings and 305 re-docks in an audit).
+- The camera sat on the plunger lane 24.7% of the time.
+- Sling normals were wrong and the bottom geometry was broken.
+- Per-frame sling/bumper checks tunnelled.
+- Flipper exits reached 13.5 px/frame against a cap of 9.
+- Targets did not reflect the ball.
+- Demo mode blocked on a banner and time.sleep.
+- The camera jittered from int() rounding.
+
+- [x] 64x192 table, full width visible, camera scrolls vertically only and keeps the ball on screen
+- [x] Every collider (walls, rubbers, bumpers, targets, flippers) tested in 8 substeps per frame; one-way gate and side guides; speed cap 8 px/frame
+- [x] Rules: drop targets light lock, two locks then 3-ball multiball with saucer jackpots, top lanes raise the bonus multiplier (flippers rotate lit lanes), skill shot, bottom lanes re-arm the kickback, spinner orbit, tilt, ball save
+- [x] Autopilot measures its own cradle-release timings and plunge powers for each shot; demo game carries across carousel slots and pacing uses interruptible_sleep
+- [x] Targets wait to pop back up until no ball sits on them; widened the gap between each sling and its inlane guide (a ball used to wedge there)
+- [x] tests/test_pinball.py (68 tests, 97.7% coverage) replaces the three old pinball test files
 
 ## Star Fox: Corneria rebuild (2026-10-08)
 
