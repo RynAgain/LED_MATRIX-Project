@@ -9,6 +9,7 @@ Layout (64x64):
 
 Month scenes:
   JAN sledding, skating, snowman JUL fireworks
+      (Jan 1: midnight fireworks)
   FEB floating hearts           AUG blazing sun + melting ice cream
   MAR drifting shamrocks        SEP trees with falling leaves
   APR rain + tulip              OCT jack-o'-lantern, moon and bats
@@ -66,8 +67,9 @@ FUTURE_COLOR = (110, 110, 130)
 class MonthScene:
     """Draws the animated scene for one month in the band area."""
 
-    def __init__(self, month):
+    def __init__(self, month, day=1):
         self.month = month
+        self.day = day
         self.tick = 0
         self.particles = []
         self._init_particles()
@@ -76,7 +78,7 @@ class MonthScene:
     def _init_particles(self):
         m = self.month
         if m == 1:
-            self.january = JanuaryScene()
+            self.january = NewYearScene() if self.day == 1 else JanuaryScene()
         elif m == 2:  # hearts: [x, y, speed, phase]
             self.particles = [[random.uniform(4, WIDTH - 4), random.uniform(0, BAND_H),
                                random.uniform(0.15, 0.35), random.uniform(0, 6.28)]
@@ -564,6 +566,11 @@ class JanuaryScene(SnowField):
     FAR_FLAKE = (196, 214, 240)
     ICE = (80, 150, 215)
     ICE_SHINE = (210, 238, 255)
+    ICE_EDGE = (50, 105, 175)
+    MOUNTAIN_CAP = (226, 236, 250)
+    MOUNTAIN_LIGHT = (112, 136, 184)
+    MOUNTAIN_LOW = (150, 172, 210)
+    MOUNTAIN_ROCK = (90, 112, 160)
     COAL = (24, 24, 36)
 
     HILL_W, HILL_H = 24, 9
@@ -690,11 +697,11 @@ class JanuaryScene(SnowField):
             top, peak_y = min((py + abs(x - px) * 0.8, py) for px, py in self.PEAKS)
             for y in range(int(round(top)), BAND_H):
                 if y - peak_y < 2.5 and (x + y) % 5:
-                    c = (226, 236, 250)
+                    c = self.MOUNTAIN_CAP
                 else:
-                    c = _lerp((112, 136, 184), (150, 172, 210), (y - top) / 10.0)
+                    c = _lerp(self.MOUNTAIN_LIGHT, self.MOUNTAIN_LOW, (y - top) / 10.0)
                     if (x * 7 + y * 13) % 23 == 0:
-                        c = _lerp(c, (90, 112, 160), 0.6)
+                        c = _lerp(c, self.MOUNTAIN_ROCK, 0.6)
                 self._pt(d, x, y, c)
 
     def _hill(self, d):
@@ -709,7 +716,7 @@ class JanuaryScene(SnowField):
         for x in range(x0, x1 + 1):
             shine = (x * 5 + self.tick // 6) % 11 == 0
             self._pt(d, x, self.GROUND - 1, self.ICE_SHINE if shine else self.ICE)
-            self._pt(d, x, self.GROUND, (50, 105, 175))
+            self._pt(d, x, self.GROUND, self.ICE_EDGE)
         for x, age in self.trail:
             self._pt(d, x, self.GROUND - 1, _lerp(self.ICE, (235, 245, 255), age / 40.0))
 
@@ -809,8 +816,12 @@ class JanuaryScene(SnowField):
         elif (self.tick // 30) % 3 == 0:
             self._pt(d, x - 2, y - 2, (255, 255, 255))
 
+    def _backdrop(self, d):
+        """Anything drawn between the sky and the mountains."""
+
     def draw(self, d):
         self._sky(d)
+        self._backdrop(d)
         self._mountains(d)
         self._draw_far(d)
         self._hill(d)
@@ -823,6 +834,125 @@ class JanuaryScene(SnowField):
         self._sledder(d)
         self._bird(d)
         self._draw_flakes(d)
+
+
+class NewYearScene(JanuaryScene):
+    """January 1st: the same snowy park at midnight under a fireworks show."""
+
+    SNOW = (200, 210, 240)
+    SNOW_SHADE = (120, 135, 180)
+    SNOW_DEEP = (85, 100, 150)
+    SOIL = (110, 125, 170)
+    SKY_TOP = (2, 3, 16)
+    SKY_LOW = (16, 20, 52)
+    PILE_BG = SKY_LOW
+    FLAKE = (210, 218, 245)
+    FLAKE_DIM = (110, 120, 160)
+    FAR_FLAKE = (60, 68, 100)
+    ICE = (40, 70, 120)
+    ICE_SHINE = (150, 180, 230)
+    ICE_EDGE = (25, 45, 85)
+    MOUNTAIN_CAP = (120, 130, 165)
+    MOUNTAIN_LIGHT = (24, 30, 58)
+    MOUNTAIN_LOW = (34, 42, 74)
+    MOUNTAIN_ROCK = (16, 20, 42)
+
+    MAX_PARTICLES = 220
+    GRAVITY = 0.018
+    COLORS = ((255, 70, 70), (80, 170, 255), (255, 215, 80), (120, 255, 140),
+              (220, 110, 255), (255, 140, 40), (255, 255, 255))
+    KINDS = ("peony", "ring", "willow", "crackle", "two_tone")
+
+    def __init__(self, rng=None):
+        super().__init__(rng)
+        self.rockets = []
+        self.sparks = []
+        self.flash = 0.0
+        self.flash_color = (255, 255, 255)
+        self.next_launch = 5
+        self.bursts = 0
+        r = random.Random(2027)
+        self.stars = [(r.randint(0, WIDTH - 1), r.randint(0, 10), r.uniform(0, 6.28))
+                      for _ in range(16)]
+
+    def launch(self):
+        self.rockets.append({
+            "x": self.rng.uniform(8, WIDTH - 8), "y": float(self.GROUND - 2),
+            "vx": self.rng.uniform(-0.12, 0.12), "vy": self.rng.uniform(-1.05, -0.85),
+            "color": self.rng.choice(self.COLORS), "kind": self.rng.choice(self.KINDS),
+        })
+
+    def burst(self, rocket):
+        kind, color = rocket["kind"], rocket["color"]
+        n = {"ring": 18, "willow": 26}.get(kind, 30)
+        second = self.rng.choice(self.COLORS)
+        for i in range(n):
+            a = 2 * math.pi * i / n + self.rng.uniform(-0.12, 0.12)
+            if kind == "ring":
+                speed = 0.75 if i % 3 else 0.35
+            elif kind == "willow":
+                speed = self.rng.uniform(0.3, 0.55)
+            else:
+                speed = self.rng.uniform(0.35, 0.8)
+            c = (255, 200, 90) if kind == "willow" else (second if kind == "two_tone" and i % 2 else color)
+            life = self.rng.randint(32, 44) if kind == "willow" else self.rng.randint(18, 28)
+            self.sparks.append([rocket["x"], rocket["y"], math.cos(a) * speed, math.sin(a) * speed,
+                                life, life, c, kind])
+        self.sparks = self.sparks[-self.MAX_PARTICLES:]
+        self.flash, self.flash_color = 1.0, color
+        self.bursts += 1
+
+    def update(self):
+        super().update()
+        self.next_launch -= 1
+        if self.next_launch <= 0:
+            self.launch()
+            if self.rng.random() < 0.3:
+                self.launch()
+            self.next_launch = self.rng.randint(14, 34)
+        for r in self.rockets:
+            r["x"] += r["vx"]
+            r["y"] += r["vy"]
+            r["vy"] += self.GRAVITY * 1.4
+            if self.rng.random() < 0.7:
+                self.sparks.append([r["x"], r["y"] + 1, self.rng.uniform(-0.05, 0.05), 0.1,
+                                    6, 6, (255, 190, 120), "trail"])
+        for r in [r for r in self.rockets if r["vy"] > -0.2 or r["y"] < 3]:
+            self.rockets.remove(r)
+            self.burst(r)
+        for p in self.sparks:
+            drag = 0.93 if p[7] == "willow" else 0.95
+            p[2] *= drag
+            p[3] = p[3] * drag + self.GRAVITY * (1.6 if p[7] == "willow" else 1.0)
+            p[0] += p[2]
+            p[1] += p[3]
+            p[4] -= 1
+        self.sparks = [p for p in self.sparks if p[4] > 0 and p[1] < self.GROUND]
+        self.flash *= 0.8
+
+    def _sky(self, d):
+        top = _lerp(self.SKY_TOP, self.flash_color, self.flash * 0.12)
+        low = _lerp(self.SKY_LOW, self.flash_color, self.flash * 0.2)
+        for y in range(BAND_H):
+            d.line([(0, BAND_Y + y), (WIDTH - 1, BAND_Y + y)], fill=_lerp(top, low, y / (BAND_H - 1)))
+        for sx, sy, ph in self.stars:
+            b = 0.3 + 0.7 * max(0.0, math.sin(self.tick * 0.07 + ph))
+            self._pt(d, sx, sy, _lerp(self.SKY_TOP, (190, 200, 240), b))
+
+    def _backdrop(self, d):
+        for r in self.rockets:
+            self._pt(d, r["x"], r["y"], (255, 230, 180))
+        for x, y, _, _, life, max_life, color, kind in self.sparks:
+            fade = life / max_life
+            if kind == "trail":
+                c = _lerp(self.SKY_LOW, color, fade * 0.8)
+            elif kind == "crackle" and fade < 0.4:
+                if (self.tick + int(x * 7)) % 3:
+                    continue
+                c = (255, 255, 230)
+            else:
+                c = _lerp(self.SKY_LOW, color, min(1.0, fade * 1.4))
+            self._pt(d, x, y, c)
 
 
 class DecemberScene(SnowField):
@@ -1071,8 +1201,8 @@ def run(matrix, duration=60):
             if should_stop():
                 break
             now = datetime.now()
-            if scene is None or scene.month != now.month:
-                scene = MonthScene(now.month)
+            if scene is None or (scene.month, scene.day) != (now.month, now.day):
+                scene = MonthScene(now.month, now.day)
             image = _render(now, scene, tick)
             matrix.SetImage(image)
             tick += 1
