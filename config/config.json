@@ -267,7 +267,7 @@
       "enabled": true
     },
     {
-      "name": "big_eye",
+      "name": "holiday",
       "type": "effect",
       "enabled": true
     },
@@ -305,16 +305,6 @@
       "name": "dvd_logo",
       "type": "effect",
       "enabled": true
-    },
-    {
-      "name": "pumpkin",
-      "type": "effect",
-      "enabled": false
-    },
-    {
-      "name": "skeleton",
-      "type": "effect",
-      "enabled": false
     },
     {
       "name": "zelda_woods",

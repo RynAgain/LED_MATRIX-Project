@@ -221,6 +221,8 @@ _DEMO_LABELS = {
     "package_boy": "PKG BOY",
     "death_ball": "DEATHBALL",
     "dvd_logo": "DVD LOGO",
+    "santa_sleigh": "SANTA",
+    "ball_drop": "BALL DROP",
 }
 
 
@@ -231,10 +233,10 @@ def build_demos_menu() -> Menu:
     Selecting one runs it in demo mode (no controller) for the configured
     duration, then returns to the menu.
     """
-    from src.feature_registry import FEATURE_MODULES
+    from src.feature_registry import LAUNCHABLE_MODULES
 
     items: List[MenuItem] = []
-    for name in sorted(FEATURE_MODULES.keys()):
+    for name in sorted(LAUNCHABLE_MODULES.keys()):
         # Friendly label if we have one; otherwise truncate to fit the
         # 64px display (~10 chars at 6px each).
         label = _DEMO_LABELS.get(name, name.upper()[:10])
@@ -262,10 +264,10 @@ def build_lock_menu() -> Menu:
     Same feature list and labels as :func:`build_demos_menu`, but activating an
     item does not launch it -- the engine pushes a duration menu for it instead.
     """
-    from src.feature_registry import FEATURE_MODULES
+    from src.feature_registry import LAUNCHABLE_MODULES
 
     items: List[MenuItem] = []
-    for name in sorted(FEATURE_MODULES.keys()):
+    for name in sorted(LAUNCHABLE_MODULES.keys()):
         label = _DEMO_LABELS.get(name, name.upper()[:10])
         items.append(MenuItem(label, ItemAction.PICK_LOCK_DEMO, payload=name))
     items.append(MenuItem("BACK", ItemAction.BACK))

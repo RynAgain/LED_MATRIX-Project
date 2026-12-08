@@ -421,8 +421,8 @@ class TestMainModule:
 
     def test_feature_modules_mapping(self):
         """All feature module paths should be importable."""
-        from src.main import FEATURE_MODULES
+        from src.feature_registry import FEATURE_MODULES, LAUNCHABLE_MODULES
         assert len(FEATURE_MODULES) >= 20, f"Expected at least 20 features, got {len(FEATURE_MODULES)}"
-        for name, path in FEATURE_MODULES.items():
+        for name, path in LAUNCHABLE_MODULES.items():
             mod = importlib.import_module(path)
             assert hasattr(mod, "run"), f"{name} ({path}) missing run()"

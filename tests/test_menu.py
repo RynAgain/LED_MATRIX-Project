@@ -30,7 +30,7 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 from src.app_state import MenuResultKind, PLAYABLE_GAMES
 from src.display import _shared
-from src.feature_registry import FEATURE_MODULES
+from src.feature_registry import LAUNCHABLE_MODULES
 from src.input import Button, EventType, InputEvent
 from src.menu import MenuSystem
 from src.menu.carousel_screen import CarouselScreen
@@ -547,7 +547,7 @@ class TestDemosSubmenu:
         demo_items = [i for i in menu.items if i.action is ItemAction.LAUNCH_DEMO]
         payloads = {i.payload for i in demo_items}
         # Every feature in the registry should appear.
-        assert payloads == set(FEATURE_MODULES.keys())
+        assert payloads == set(LAUNCHABLE_MODULES.keys())
         # A BACK item is appended.
         assert menu.items[-1].action is ItemAction.BACK
 
@@ -584,7 +584,7 @@ class TestDemosSubmenu:
         result = menu.run(FakeMatrix(), ctrl)
         assert result.kind is MenuResultKind.LAUNCH_DEMO
         # Payload is a valid feature name.
-        assert result.payload in FEATURE_MODULES
+        assert result.payload in LAUNCHABLE_MODULES
 
 
 # ---------------------------------------------------------------------------

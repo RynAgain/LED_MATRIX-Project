@@ -48,7 +48,6 @@ FEATURE_MODULES = {
     "album_art": "src.display.album_art",
     "starfox": "src.display.starfox",
     "fractal": "src.display.fractal",
-    "big_eye": "src.display.big_eye",
     "flight_radar": "src.display.flight_radar",
     "rain_radar": "src.display.rain_radar",
     "dungeon": "src.display.dungeon",
@@ -65,9 +64,23 @@ FEATURE_MODULES = {
     "pinball": "src.display.pinball",
     "month_calendar": "src.display.month_calendar",
     "dvd_logo": "src.display.dvd_logo",
+    "holiday": "src.display.holidays",
+}
+
+# Seasonal scenes. They join the carousel only through the "holiday" slot,
+# which picks from the upcoming holiday (src.display.holidays.HOLIDAYS), but
+# stay launchable on their own from the Demos and Lock Demo menus.
+HOLIDAY_MODULES = {
     "pumpkin": "src.display.pumpkin",
     "skeleton": "src.display.skeleton",
+    "big_eye": "src.display.big_eye",
+    "santa_sleigh": "src.display.holidays.santa_sleigh",
+    "snowman": "src.display.holidays.snowman",
+    "fireworks": "src.display.holidays.fireworks",
+    "ball_drop": "src.display.holidays.ball_drop",
 }
+
+LAUNCHABLE_MODULES = {**FEATURE_MODULES, **HOLIDAY_MODULES}
 
 
 # Features that require internet connectivity (canonical location).

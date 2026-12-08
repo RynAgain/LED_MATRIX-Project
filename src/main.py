@@ -497,7 +497,7 @@ def _register_simulator_modules():
 
 
 # Import canonical feature registry (single source of truth)
-from src.feature_registry import FEATURE_MODULES
+from src.feature_registry import LAUNCHABLE_MODULES
 
 
 def run_feature(feature_name, matrix, duration, controller=None):
@@ -505,7 +505,7 @@ def run_feature(feature_name, matrix, duration, controller=None):
     Run a single display feature.
 
     Args:
-        feature_name: Name of the feature to run (must be in FEATURE_MODULES).
+        feature_name: Name of the feature to run (must be in LAUNCHABLE_MODULES).
         matrix: RGBMatrix instance.
         duration: How long to run the feature in seconds.
         controller: Optional src.input.Controller. When provided AND the target
@@ -518,7 +518,7 @@ def run_feature(feature_name, matrix, duration, controller=None):
     Returns:
         True if feature completed successfully, False on error.
     """
-    module_path = FEATURE_MODULES.get(feature_name)
+    module_path = LAUNCHABLE_MODULES.get(feature_name)
     if not module_path:
         logger.warning("Unknown feature: %s", feature_name)
         return False

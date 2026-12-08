@@ -30,7 +30,7 @@ from src.app_state import (
     MenuResultKind,
 )
 from src.display import _shared
-from src.feature_registry import FEATURE_MODULES
+from src.feature_registry import LAUNCHABLE_MODULES
 from src.input import Button, EventType, InputEvent
 from src.menu import MenuSystem
 from src.menu.menu_data import (
@@ -131,10 +131,10 @@ class TestLockMenuData:
         assert item.action is ItemAction.OPEN_SUBMENU
         assert item.payload == MENU_LOCK
 
-    def test_lock_menu_mirrors_the_feature_registry(self):
+    def test_lock_menu_lists_every_launchable_feature(self):
         menu = build_lock_menu()
         names = [i.payload for i in menu.items if i.action is ItemAction.PICK_LOCK_DEMO]
-        assert names == sorted(FEATURE_MODULES.keys())
+        assert names == sorted(LAUNCHABLE_MODULES.keys())
         assert menu.items[-1].action is ItemAction.BACK
 
     def test_lock_menu_is_registered(self):
@@ -205,7 +205,7 @@ class TestLockMenuFlow:
         ])
         result = menu.run(FakeMatrix(), ctrl)
         assert result.kind is MenuResultKind.LAUNCH_LOCKED_DEMO
-        assert result.payload == sorted(FEATURE_MODULES.keys())[0]
+        assert result.payload == sorted(LAUNCHABLE_MODULES.keys())[0]
         assert result.duration == LOCK_DURATIONS[0][1]
 
     def test_second_duration_row_maps_to_second_duration(self, config):

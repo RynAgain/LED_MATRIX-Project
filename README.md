@@ -39,6 +39,15 @@ A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles t
 | Maze 3D | First-person 3D maze |
 | Terrain Ball | Ball rolling on procedural terrain |
 
+### Holidays
+One carousel slot plays a random scene from the holiday in progress, or the next one coming up. Set `"holiday_override": "christmas"` in `config/config.json` to preview a holiday out of season.
+
+| Holiday | Scenes |
+|---------|--------|
+| Halloween (Oct) | Carved jack-o'-lantern, dancing skeleton, giant staring eye |
+| Christmas (Dec 1-26) | Santa's sleigh over a snowy town dropping presents down chimneys; a snowman that builds itself |
+| New Year (Dec 27-Jan 2) | Fireworks over a skyline with a HAPPY NEW YEAR finale; Times Square ball drop countdown |
+
 ### Info Displays
 | Feature | Description |
 |---------|-------------|
