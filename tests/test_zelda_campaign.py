@@ -228,7 +228,7 @@ def test_runner_saves_after_display_error(tmp_path):
 def test_preview_is_not_published():
     from src.feature_registry import FEATURE_MODULES
     assert "src.display.zelda_quest.preview" not in FEATURE_MODULES.values()
-    assert "zelda_quest" in FEATURE_MODULES
+    assert "zelda_woods" in FEATURE_MODULES
 
 
 def test_area_schema_rejects_unbeatable_metadata():

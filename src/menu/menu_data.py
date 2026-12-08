@@ -192,7 +192,6 @@ _DEMO_LABELS = {
     "flight_radar": "AIR RADAR",
     "rain_radar": "RAINRADAR",
     "dungeon": "DUNGEON",
-    "zelda_quest": "ZELDA QUEST",
     "zelda_woods": "ZELDA WOODS",
     "month_calendar": "CALENDAR",
     "bitcoin_price": "BITCOIN",
