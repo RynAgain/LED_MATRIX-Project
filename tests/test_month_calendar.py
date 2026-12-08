@@ -16,6 +16,7 @@ from src.display.month_calendar import (
     DecemberScene,
     HEIGHT,
     JanuaryScene,
+    NewYearScene,
     MonthScene,
     WIDTH,
     _render,
@@ -177,7 +178,33 @@ def test_january_snowman_has_carrot_and_beanie():
     assert _pixel(scene, sx, top - 1) == (40, 110, 210), "beanie"
 
 
-@pytest.mark.parametrize("cls", [JanuaryScene, DecemberScene])
+def test_new_years_day_gets_the_fireworks_scene_and_other_days_do_not():
+    assert isinstance(MonthScene(1, 1).january, NewYearScene)
+    jan2 = MonthScene(1, 2).january
+    assert isinstance(jan2, JanuaryScene) and not isinstance(jan2, NewYearScene)
+
+
+def test_fireworks_launch_burst_and_stay_bounded():
+    scene = NewYearScene(rng=random.Random(11))
+    for _ in range(1500):
+        scene.update()
+        assert len(scene.sparks) <= scene.MAX_PARTICLES + 60
+        assert all(p[1] < scene.GROUND for p in scene.sparks)
+    assert scene.bursts > 30
+
+
+def test_burst_lights_up_the_sky_then_fades():
+    scene = NewYearScene(rng=random.Random(12))
+    scene.burst({"x": 30.0, "y": 6.0, "kind": "peony", "color": (255, 70, 70)})
+    assert scene.flash == 1.0 and len(scene.sparks) >= 20
+    scene.next_launch = 10 ** 6
+    for _ in range(60):
+        scene.update()
+    assert scene.flash < 0.01
+    assert not [p for p in scene.sparks if p[7] == "peony"]
+
+
+@pytest.mark.parametrize("cls", [JanuaryScene, NewYearScene, DecemberScene])
 def test_snow_scenes_draw_through_a_full_rotation(cls):
     scene = cls(rng=random.Random(10))
     img = Image.new("RGB", (WIDTH, HEIGHT))
