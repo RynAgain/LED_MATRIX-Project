@@ -1,128 +1,87 @@
 #!/usr/bin/env python3
-"""Pixel fractal unfolding demo for 64x64 LED matrix.
+"""Fractal scenes for the 64x64 LED matrix, joined by crossfades.
 
-Renders fractals that progressively "unfold" on screen, revealing more detail
-with each frame. Cycles through multiple fractal types:
+Scenes, in carousel order (each slot picks up where the last one stopped):
 
-1. **Sierpinski Triangle** – recursive subdivision that fills in pixel by pixel.
-2. **Mandelbrot Zoom** – progressive zoom into the set with iteration-depth color.
-3. **Dragon Curve** – L-system fractal drawn stroke by stroke.
+* Mandelbrot dive: a continuous zoom into a boundary point. Each keyframe is
+  rendered at 1.5x the panel size and covers 1.5x the next one, so a frame is
+  just a crop of the current keyframe scaled to 64x64; the next keyframe is
+  computed a few rows per frame while the current one plays. That keeps the
+  zoom at full frame rate in pure Python on a Pi.
+* Swaying tree: a recursive tree that grows in, then bends in gusting wind.
+* Morphing Julia: c travels round the circle |c| = 0.7885 while the plane
+  turns slowly. Julia sets are symmetric through the origin, so only half the
+  pixels are iterated.
+* Barnsley fern: the four-map chaos game, drawn by density, swaying as a shear.
+* Dragon curve, Sierpinski triangle and Sierpinski carpet, drawn as they unfold.
 
-Each fractal builds itself visually over time, creating an organic "unfolding"
-effect before transitioning to the next.
+Animation is counted in frames, so a slow panel plays scenes more slowly
+rather than skipping work; slot length and pacing use the wall clock.
 """
 
-import time
+import logging
 import math
 import random
-import logging
-from PIL import Image
-from src.display._shared import should_stop, interruptible_sleep
+import time
+
+from PIL import Image, ImageDraw
+
+from src.display._shared import interruptible_sleep, should_stop
 from src.display._utils import _hsv_to_rgb
 
 logger = logging.getLogger(__name__)
 
 WIDTH, HEIGHT = 64, 64
-FRAME_INTERVAL = 1.0 / 30  # 30 FPS
+FPS = 30
+FRAME_INTERVAL = 1.0 / FPS
+FADE_FRAMES = FPS               # crossfade length
+PREP_FRAMES = FPS               # the next scene warms up during the last second
+PREP_STEPS = 4                  # prepare() steps run per frame while warming
+
+BLACK = (0, 0, 0)
 
 
-# ---------------------------------------------------------------------------
-# Color palettes
-# ---------------------------------------------------------------------------
+def _smoothstep(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def _gradient(stops, n=256):
+    """Cyclic palette of n colours through the given (r, g, b) stops."""
+    out = []
+    k = len(stops)
+    for i in range(n):
+        f = i * k / n
+        a, b = stops[int(f) % k], stops[(int(f) + 1) % k]
+        t = _smoothstep(f - int(f))
+        out.append(tuple(int(a[j] + (b[j] - a[j]) * t) for j in range(3)))
+    return out
+
 
 def _depth_color(depth, max_depth, hue_offset=0.0):
-    """Map a recursion/iteration depth to a vibrant color."""
-    if max_depth == 0:
-        t = 0.0
-    else:
-        t = depth / max_depth
-    hue = (t * 0.7 + hue_offset) % 1.0
-    return _hsv_to_rgb(hue, 1.0, 1.0)
+    """Map a recursion/iteration depth to a vibrant colour."""
+    t = depth / max_depth if max_depth else 0.0
+    return _hsv_to_rgb((t * 0.7 + hue_offset) % 1.0, 1.0, 1.0)
+
+
+class Scene:
+    frames = FPS * 15
+
+    def prepare(self):
+        """Work to do before frame 0, run a few steps per frame while warming."""
+        return iter(())
+
+    def frame(self, n):
+        raise NotImplementedError
 
 
 # ---------------------------------------------------------------------------
-# Fractal 1: Sierpinski Triangle (pixel-by-pixel unfold)
-# ---------------------------------------------------------------------------
-
-# Chaos-game iterates converge onto the attractor exponentially; the first
-# handful start from an arbitrary seed point and land off the triangle.
-_CHAOS_BURN_IN = 10
-
-
-def _sierpinski_points(max_points=None):
-    """Generate Sierpinski triangle points using the chaos game algorithm.
-
-    Yields (x, y) coordinates one at a time for progressive reveal. With
-    ``max_points=None`` the generator is unbounded, so the reveal fills in over
-    the wall-clock duration regardless of the frame rate actually achieved --
-    pre-sizing it to an assumed 30fps left the triangle half-drawn on hardware
-    that renders slower.
-    """
-    # Triangle vertices scaled to 64x64
-    vertices = [(32, 2), (2, 61), (61, 61)]
-    x, y = 32.0, 32.0
-
-    for _ in range(_CHAOS_BURN_IN):
-        v = random.choice(vertices)
-        x = (x + v[0]) / 2.0
-        y = (y + v[1]) / 2.0
-
-    emitted = 0
-    while max_points is None or emitted < max_points:
-        v = random.choice(vertices)
-        x = (x + v[0]) / 2.0
-        y = (y + v[1]) / 2.0
-        emitted += 1
-        yield (int(x), int(y))
-
-
-def _run_sierpinski(matrix, duration=15):
-    """Sierpinski triangle unfolding via chaos game - points appear progressively."""
-    start = time.time()
-    image = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-    pixels = image.load()
-
-    # Pre-generate points for smooth animation
-    points_per_frame = 40
-    total_points = 0
-    hue_offset = 0.0
-
-    point_gen = _sierpinski_points()  # unbounded: reveal is paced by wall clock
-
-    while time.time() - start < duration:
-        if should_stop():
-            return False
-        frame_start = time.time()
-
-        # Add new points each frame
-        for _ in range(points_per_frame):
-            try:
-                px, py = next(point_gen)
-                if 0 <= px < WIDTH and 0 <= py < HEIGHT:
-                    color = _depth_color(total_points % 200, 200, hue_offset)
-                    pixels[px, py] = color
-                    total_points += 1
-            except StopIteration:
-                break
-
-        hue_offset += 0.001
-        matrix.SetImage(image)
-
-        elapsed = time.time() - frame_start
-        sleep_time = FRAME_INTERVAL - elapsed
-        if sleep_time > 0:
-            time.sleep(sleep_time)
-
-    return True
-
-
-# ---------------------------------------------------------------------------
-# Fractal 2: Mandelbrot zoom unfold
+# Mandelbrot dive
 # ---------------------------------------------------------------------------
 
 def _mandelbrot_iter(cx, cy, max_iter):
-    """Compute Mandelbrot escape iteration for a point."""
-    zx, zy = 0.0, 0.0
+    """Escape iteration count for c = cx + i*cy (max_iter if it never escapes)."""
+    zx = zy = 0.0
     for i in range(max_iter):
         if zx * zx + zy * zy > 4.0:
             return i
@@ -130,349 +89,486 @@ def _mandelbrot_iter(cx, cy, max_iter):
     return max_iter
 
 
-def _mandelbrot_view(t):
-    """Camera for progress ``t`` in 0..1: (scale, cx, cy, max_iter).
+_LOG2 = math.log(2.0)
 
-    The centre sits ON the zoom target for the whole flight. An earlier
-    version interpolated the centre from (-0.5, 0) toward the target while
-    the scale was already zooming exponentially; the viewport spent most of
-    the segment over set interior where nothing escapes within the 80
-    iteration cap, so the panel rendered fully black from roughly t=0.15 to
-    t=0.88. Zooming straight at a boundary point keeps escaping pixels in
-    frame at every depth (measured 20-100%% lit along the whole trajectory).
-    """
-    target_cx, target_cy = -0.7436439, 0.1318259
-    initial_scale = 3.5
-    final_scale = 0.0002
-
-    eased_t = t * (2 - t)  # Ease-out so we slow down as we get deeper
-    scale = initial_scale * math.exp(
-        math.log(final_scale / initial_scale) * eased_t)
-    zoom_factor = initial_scale / scale
-    max_iter = int(30 + math.log2(max(1, zoom_factor)) * 25)
-    max_iter = min(max_iter, 80)  # 64x64 needs no more; 300 = ~1fps on Pi
-    return scale, target_cx, target_cy, max_iter
+# Boundary points that stay detailed all the way down to DIVE_END_WIDTH.
+DIVES = [
+    (-0.743643887037151, 0.131825904205330),    # seahorse valley spiral
+    (-0.761574, -0.0847596),                     # double spiral
+    (-1.7687788, -0.0017389),                    # mini-brot on the antenna
+    (-0.16070135, 1.0375665),                    # spiral arms off the top bulb
+    (-0.10109636, 0.95628651),                   # tendrils off the top bulb
+]
+KEY = 96                        # keyframe size in px
+STEP = KEY / WIDTH              # zoom per keyframe
+DIVE_START_WIDTH = 3.2
+DIVE_END_WIDTH = 2e-5
+SEG_FRAMES = 22                 # frames per keyframe
+DIVE_PALETTE = _gradient([(0, 7, 100), (32, 107, 203), (237, 255, 255),
+                          (255, 170, 0), (120, 20, 40), (0, 2, 30)], 255)
 
 
-def _run_mandelbrot(matrix, duration=20):
-    """Mandelbrot set that progressively increases iteration depth and zooms in.
+def _dive_iters(width):
+    return int(min(420, 56 + 26 * math.log2(DIVE_START_WIDTH / width)))
 
-    The fractal "unfolds" as more iterations reveal finer boundary detail,
-    and a slow zoom pulls the viewer into an interesting boundary region.
-    Stays on the edge of the set where detail is infinite.
-    """
-    start = time.time()
 
-    while time.time() - start < duration:
-        if should_stop():
-            return False
-        frame_start = time.time()
+def _mandel_rows(cx, cy, width, out, rows):
+    """Fill rows of a KEY x KEY palette-index keyframe centred on (cx, cy)."""
+    max_iter = _dive_iters(width)
+    px = width / KEY
+    x0 = cx - (KEY / 2 - 0.5) * px
+    log_bail = math.log(4.0)
+    for row in rows:
+        ci = cy - (KEY / 2 - 0.5 - row) * px
+        base = row * KEY
+        for col in range(KEY):
+            cr = x0 + col * px
+            # Skip the main cardioid and the period-2 bulb outright.
+            q = (cr - 0.25) ** 2 + ci * ci
+            if q * (q + cr - 0.25) <= 0.25 * ci * ci or (cr + 1) ** 2 + ci * ci <= 0.0625:
+                out[base + col] = 0
+                continue
+            zr = zi = 0.0
+            zr2 = zi2 = 0.0
+            n = 0
+            while n < max_iter and zr2 + zi2 <= 4.0:
+                zi = 2 * zr * zi + ci
+                zr = zr2 - zi2 + cr
+                zr2, zi2 = zr * zr, zi * zi
+                n += 1
+            if n >= max_iter:
+                out[base + col] = 0
+            else:
+                mu = n + 1 - math.log(math.log(zr2 + zi2) / log_bail) / _LOG2
+                out[base + col] = 1 + int(math.sqrt(max(mu, 0.0)) * 22) % 255
+        yield row
 
-        # Progress 0..1 over the duration; the camera maths lives in
-        # _mandelbrot_view so the no-blackout property is testable.
-        t = min(1.0, (time.time() - start) / duration)
-        scale, cx, cy, max_iter = _mandelbrot_view(t)
 
-        image = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-        pixels = image.load()
+class MandelbrotDive(Scene):
+    def __init__(self, target, start_width=DIVE_START_WIDTH, end_width=DIVE_END_WIDTH):
+        self.cx, self.cy = target
+        self.widths = []
+        w = start_width
+        while w > end_width:
+            self.widths.append(w)
+            w /= STEP
+        self.frames = (len(self.widths) - 1) * SEG_FRAMES
+        self.keys = {}
+        self._building = None
+        self._hue = 0
 
-        for py in range(HEIGHT):
-            for px in range(WIDTH):
-                # Map pixel to complex plane
-                real = cx + (px - WIDTH / 2) * scale / WIDTH
-                imag = cy + (py - HEIGHT / 2) * scale / HEIGHT
+    def _build(self, k):
+        buf = bytearray(KEY * KEY)
+        for _ in _mandel_rows(self.cx, self.cy, self.widths[k], buf, range(KEY)):
+            yield
+        self.keys[k] = buf
 
-                iters = _mandelbrot_iter(real, imag, max_iter)
+    def prepare(self):
+        yield from self._build(0)
 
-                if iters == max_iter:
-                    pixels[px, py] = (0, 0, 0)
-                else:
-                    # Smooth coloring with shifted palette as we zoom
-                    color = _depth_color(iters, max_iter, hue_offset=t * 0.5)
-                    pixels[px, py] = color
+    def _image(self, k, shift):
+        img = Image.frombytes("P", (KEY, KEY), bytes(self.keys[k]))
+        pal = [BLACK] + DIVE_PALETTE[shift:] + DIVE_PALETTE[:shift]
+        img.putpalette([c for rgb in pal for c in rgb])
+        return img.convert("RGB")
 
-        matrix.SetImage(image)
-
-        elapsed = time.time() - frame_start
-        sleep_time = FRAME_INTERVAL - elapsed
-        if sleep_time > 0:
-            time.sleep(sleep_time)
-
-    return True
+    def frame(self, n):
+        k, f = divmod(n, SEG_FRAMES)
+        k = min(k, len(self.widths) - 2)
+        if k not in self.keys:                  # only if prepare() or a frame was skipped
+            for _ in self._build(k):
+                pass
+        if k + 1 not in self.keys and self._building is None:
+            self._building = (k + 1, self._build(k + 1))
+        if self._building is not None:
+            per = -(-KEY // (SEG_FRAMES - 2))
+            for _ in range(per):
+                if next(self._building[1], "done") == "done":
+                    self._building = None
+                    break
+        self.keys.pop(k - 1, None)
+        u = min(1.0, (n - k * SEG_FRAMES) / SEG_FRAMES)
+        size = KEY * STEP ** -u
+        lo = (KEY - size) / 2
+        img = self._image(k, (n // 2) % 255)
+        return img.resize((WIDTH, HEIGHT), Image.BICUBIC, box=(lo, lo, lo + size, lo + size))
 
 
 # ---------------------------------------------------------------------------
-# Fractal 3: Dragon Curve (L-system stroke-by-stroke unfold)
+# Morphing Julia
+# ---------------------------------------------------------------------------
+
+JULIA_R = 0.7885
+JULIA_ITERS = 40
+JULIA_RAMP = 32                 # fixed dark indices for slowly escaping points
+JULIA_PALETTE = _gradient([(120, 0, 160), (255, 60, 120), (255, 200, 80),
+                           (255, 255, 230), (40, 160, 255)], 255 - JULIA_RAMP)
+JULIA_BG = [(int(4 + 26 * t), int(2 * t), int(14 + 60 * t))
+            for t in (i / (JULIA_RAMP - 1) for i in range(JULIA_RAMP))]
+
+
+class JuliaMorph(Scene):
+    frames = FPS * 18
+
+    def __init__(self, phase=0.0):
+        self.phase = phase
+        self.buf = bytearray(WIDTH * HEIGHT)
+
+    def c(self, n):
+        a = self.phase + math.pi * n / self.frames
+        return complex(JULIA_R * math.cos(a), JULIA_R * math.sin(a))
+
+    def frame(self, n):
+        c = self.c(n)
+        rot = n * 0.004
+        span = 3.0 - 0.6 * math.sin(math.pi * n / self.frames)
+        step = span / WIDTH
+        du, dv = complex(math.cos(rot), math.sin(rot)) * step, complex(-math.sin(rot), math.cos(rot)) * step
+        buf = self.buf
+        log_bail = math.log(4.0)
+        last = WIDTH * HEIGHT - 1
+        for y in range(HEIGHT // 2):
+            row = (y - 31.5) * dv
+            for x in range(WIDTH):
+                z = (x - 31.5) * du + row
+                n_it = 0
+                while n_it < JULIA_ITERS:
+                    zr, zi = z.real, z.imag
+                    m = zr * zr + zi * zi
+                    if m > 4.0:
+                        break
+                    z = z * z + c
+                    n_it += 1
+                if n_it >= JULIA_ITERS:
+                    v = 0
+                else:
+                    mu = max(0.0, n_it + 1 - math.log(math.log(m) / log_bail) / _LOG2)
+                    v = 1 + int(mu * 4) if mu < 7.75 else (
+                        1 + JULIA_RAMP + int(mu * 9) % (255 - JULIA_RAMP))
+                i = y * WIDTH + x
+                buf[i] = v
+                buf[last - i] = v
+        img = Image.frombytes("P", (WIDTH, HEIGHT), bytes(buf))
+        shift = n % len(JULIA_PALETTE)
+        pal = [BLACK] + JULIA_BG + JULIA_PALETTE[shift:] + JULIA_PALETTE[:shift]
+        img.putpalette([ch for rgb in pal for ch in rgb])
+        return img.convert("RGB")
+
+
+# ---------------------------------------------------------------------------
+# Swaying tree
+# ---------------------------------------------------------------------------
+
+TREE_DEPTH = 9
+SS = 2                          # supersampling for the line scenes
+
+
+class SwayingTree(Scene):
+    frames = FPS * 16
+    GROW = FPS * 4
+
+    def __init__(self, rng=None):
+        rng = rng or random.Random()
+        self.spread = rng.uniform(0.3, 0.42)
+        self.shrink = rng.uniform(0.68, 0.74)
+        self.hue = rng.random()
+        self.jitter = [rng.uniform(-0.18, 0.18) for _ in range(2 ** (TREE_DEPTH + 1))]
+        self.stretch = [rng.uniform(0.8, 1.15) for _ in range(2 ** (TREE_DEPTH + 1))]
+
+    def wind(self, n):
+        t = n / FPS
+        gust = 0.5 + 0.5 * math.sin(t * 0.7) * math.sin(t * 0.23 + 1.0)
+        return 0.06 + 0.14 * gust, t
+
+    def frame(self, n):
+        s = WIDTH * SS
+        img = Image.new("RGB", (s, s), BLACK)
+        d = ImageDraw.Draw(img)
+        grow = 0.4 + _smoothstep(n / self.GROW) * (TREE_DEPTH - 0.4)
+        amp, t = self.wind(n)
+        leaf = _hsv_to_rgb((self.hue + n / (self.frames * 4)) % 1.0, 0.65, 1.0)
+        stack = [(s / 2, s - 2, -math.pi / 2, s * 0.25, 0, 1)]
+        while stack:
+            x, y, a, length, depth, idx = stack.pop()
+            reach = min(1.0, grow - depth)
+            if reach <= 0:
+                continue
+            bend = amp * math.sin(t * 1.6 - depth * 0.45) * (depth + 1) / TREE_DEPTH
+            a2 = a + bend + self.jitter[idx % len(self.jitter)]
+            x2 = x + math.cos(a2) * length * reach
+            y2 = y + math.sin(a2) * length * reach
+            f = depth / TREE_DEPTH
+            wood = (int(110 - 40 * f), int(70 + 60 * f), int(40 + 20 * f))
+            col = tuple(int(wood[j] + (leaf[j] - wood[j]) * f ** 2) for j in range(3))
+            d.line([(x, y), (x2, y2)], fill=col, width=max(1, int((TREE_DEPTH - depth) * SS * 0.45)))
+            if depth == TREE_DEPTH - 1 and reach >= 1:
+                d.ellipse([x2 - 1.5, y2 - 1.5, x2 + 1.5, y2 + 1.5], fill=leaf)
+            if reach >= 1 and depth + 1 < TREE_DEPTH:
+                for side in (-1, 1):
+                    child = idx * 2 + (side > 0)
+                    stack.append((x2, y2, a2 + side * self.spread,
+                                  length * self.shrink * self.stretch[child % len(self.stretch)],
+                                  depth + 1, child))
+        return img.resize((WIDTH, HEIGHT), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------------------
+# Barnsley fern
+# ---------------------------------------------------------------------------
+
+FERN_MAPS = [                   # (a, b, c, d, e, f, cumulative probability)
+    (0.0, 0.0, 0.0, 0.16, 0.0, 0.0, 0.01),
+    (0.85, 0.04, -0.04, 0.85, 0.0, 1.6, 0.86),
+    (0.2, -0.26, 0.23, 0.22, 0.0, 1.6, 0.93),
+    (-0.15, 0.28, 0.26, 0.24, 0.0, 0.44, 1.0),
+]
+FERN_POINTS_PER_FRAME = 900
+FERN_GROW = FPS * 7
+
+
+class BarnsleyFern(Scene):
+    frames = FPS * 16
+
+    def __init__(self, rng=None):
+        self.rng = rng or random.Random()
+        s = WIDTH * SS
+        self.size = s
+        self.counts = bytearray(s * s)
+        self.x = self.y = 0.0
+        self.hue = self.rng.uniform(0.25, 0.42)
+
+    def _plot(self, k):
+        s, counts, rng = self.size, self.counts, self.rng
+        x, y = self.x, self.y
+        scale = s / 10.6
+        for _ in range(k):
+            r = rng.random()
+            for a, b, c, d, e, f, p in FERN_MAPS:
+                if r <= p:
+                    break
+            x, y = a * x + b * y + e, c * x + d * y + f
+            px = int(s / 2 + x * scale)
+            py = int(s - 2 - y * scale)
+            if 0 <= px < s and 0 <= py < s:
+                i = py * s + px
+                if counts[i] < 255:
+                    counts[i] += 1
+        self.x, self.y = x, y
+
+    def frame(self, n):
+        if n < FERN_GROW:
+            self._plot(FERN_POINTS_PER_FRAME)
+        s = self.size
+        lum = Image.frombytes("L", (s, s), bytes(self.counts))
+        lum = lum.point([min(255, int(255 * math.log1p(v) / math.log1p(24))) for v in range(256)])
+        tip = _hsv_to_rgb((self.hue + 0.12) % 1.0, 0.7, 1.0)
+        base = _hsv_to_rgb(self.hue, 0.95, 0.55)
+        img = Image.merge("RGB", [lum.point(lambda v, j=j: int(v / 255 * (base[j] + (tip[j] - base[j]) * v / 255)))
+                                  for j in range(3)])
+        t = n / FPS
+        shear = 0.06 * math.sin(t * 1.3) + 0.03 * math.sin(t * 0.47)
+        img = img.transform((s, s), Image.AFFINE, (1, shear, -shear * s, 0, 1, 0), Image.BICUBIC)
+        return img.resize((WIDTH, HEIGHT), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------------------
+# Dragon curve, Sierpinski triangle, Sierpinski carpet
 # ---------------------------------------------------------------------------
 
 def _dragon_curve_points(iterations):
-    """Generate dragon curve points using iterative folding.
-
-    Returns a list of (x, y) points representing the curve path.
-    """
-    # Build direction sequence
-    turns = [1]  # 1 = right, 0 = left
+    """Lattice walk of the dragon curve after the given number of folds."""
+    turns = [1]
     for _ in range(iterations - 1):
         turns = turns + [1] + [1 - t for t in reversed(turns)]
-
-    # Walk the path
-    dx = [1, 0, -1, 0]  # East, South, West, North
-    dy = [0, 1, 0, -1]
-    direction = 0
-    x, y = 0, 0
+    dx, dy = [1, 0, -1, 0], [0, 1, 0, -1]
+    direction, x, y = 0, 0, 0
     points = [(x, y)]
-
     for turn in turns:
-        if turn == 1:
-            direction = (direction + 1) % 4
-        else:
-            direction = (direction - 1) % 4
+        direction = (direction + (1 if turn else -1)) % 4
         x += dx[direction]
         y += dy[direction]
         points.append((x, y))
-
     return points
 
 
-def _run_dragon_curve(matrix, duration=15):
-    """Dragon curve that draws itself stroke by stroke."""
-    start = time.time()
-
-    # 11 iterations (2048 points) has a 63x52 bounding box, which lands on the
-    # panel at scale 1.0 -- i.e. lattice-aligned, no collapsing. 12 iterations
-    # is 95 wide, so it has to be squashed to 0.63 and two thirds of the points
-    # pile onto pixels already drawn: twice the work for less visible detail.
-    iterations = 11
-    points = _dragon_curve_points(iterations)
-
-    # Scale and center the points to fit 64x64
-    if not points:
-        return True
-
-    min_x = min(p[0] for p in points)
-    max_x = max(p[0] for p in points)
-    min_y = min(p[1] for p in points)
-    max_y = max(p[1] for p in points)
-
-    range_x = max_x - min_x or 1
-    range_y = max_y - min_y or 1
-
-    # Fit within the panel leaving a 1px margin (uniform scale, aspect kept).
-    available = float(WIDTH - 1)
-    scale = min(available / range_x, available / range_y)
-    offset_x = (WIDTH - range_x * scale) / 2 - min_x * scale
-    offset_y = (HEIGHT - range_y * scale) / 2 - min_y * scale
-
-    scaled_points = []
-    for px, py in points:
-        sx = int(px * scale + offset_x)
-        sy = int(py * scale + offset_y)
-        sx = max(0, min(WIDTH - 1, sx))
-        sy = max(0, min(HEIGHT - 1, sy))
-        scaled_points.append((sx, sy))
-
-    image = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-    pixels = image.load()
-
-    total_segments = len(scaled_points) - 1
-    # run() can hand us a duration shorter than a single frame interval; int()
-    # then floors to 0 and the division below raises ZeroDivisionError.
-    expected_frames = max(1, int(duration / FRAME_INTERVAL))
-    segments_per_frame = max(1, total_segments // expected_frames)
-    current_segment = 0
-
-    while time.time() - start < duration:
-        if should_stop():
-            return False
-        frame_start = time.time()
-
-        # Draw new segments this frame
-        end_segment = min(current_segment + segments_per_frame, total_segments)
-        for i in range(current_segment, end_segment):
-            x0, y0 = scaled_points[i]
-            x1, y1 = scaled_points[i + 1]
-
-            # Color based on progress through curve
-            color = _depth_color(i, total_segments, hue_offset=0.6)
-
-            # Adjacent points are a single pixel; anything further apart (only
-            # possible when the curve is upscaled) needs interpolating.
-            if abs(x1 - x0) <= 1 and abs(y1 - y0) <= 1:
-                pixels[x1, y1] = color
-            else:
-                # Bresenham-ish for longer segments
-                steps = max(abs(x1 - x0), abs(y1 - y0))
-                for s in range(steps + 1):
-                    t = s / max(steps, 1)
-                    lx = int(x0 + (x1 - x0) * t)
-                    ly = int(y0 + (y1 - y0) * t)
-                    if 0 <= lx < WIDTH and 0 <= ly < HEIGHT:
-                        pixels[lx, ly] = color
-
-        current_segment = end_segment
-        matrix.SetImage(image)
-
-        # If we've drawn everything, hold the final image
-        if current_segment >= total_segments:
-            while time.time() - start < duration:
-                if should_stop():
-                    return False
-                matrix.SetImage(image)  # keep pushing frames for watchdog
-                time.sleep(FRAME_INTERVAL)
-            break
-
-        elapsed = time.time() - frame_start
-        sleep_time = FRAME_INTERVAL - elapsed
-        if sleep_time > 0:
-            time.sleep(sleep_time)
-
-    return True
+# 11 folds (2048 points) span 63x52, so the curve sits on the panel at scale 1.
+DRAGON_ITERATIONS = 11
 
 
-# ---------------------------------------------------------------------------
-# Fractal 4: Recursive square subdivision (Sierpinski carpet unfold)
-# ---------------------------------------------------------------------------
+class DragonCurve(Scene):
+    frames = FPS * 12
+    DRAW = FPS * 9
 
-# A 64px panel supports exactly three carpet levels: successive thirds are
-# 64 -> 21.3 -> 7.1 -> 2.4, and below ~3px there is no room left to carve out a
-# centre square. max_level was 4, so levels 3 and 4 never drew anything while
-# still claiming two fifths of the segment's time budget -- the deepest visible
-# level finished 54% of the way in and the remaining 46% was a frozen image.
+    def __init__(self):
+        pts = _dragon_curve_points(DRAGON_ITERATIONS)
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        ox = (WIDTH - 1 - (max(xs) - min(xs))) // 2 - min(xs)
+        oy = (HEIGHT - 1 - (max(ys) - min(ys))) // 2 - min(ys)
+        self.points = [(x + ox, y + oy) for x, y in pts]
+        self.image = Image.new("RGB", (WIDTH, HEIGHT), BLACK)
+        self.drawn = 0
+
+    def frame(self, n):
+        total = len(self.points)
+        upto = min(total, int(total * _smoothstep(n / self.DRAW) + 1))
+        px = self.image.load()
+        for i in range(self.drawn, upto):
+            x, y = self.points[i]
+            px[x, y] = _depth_color(i, total, 0.6)
+        self.drawn = max(self.drawn, upto)
+        return self.image.copy()
+
+
+_CHAOS_BURN_IN = 10
+
+
+def _sierpinski_points(max_points=None, rng=None):
+    """Chaos-game points on the Sierpinski triangle (unbounded by default)."""
+    rng = rng or random
+    vertices = [(32, 2), (2, 61), (61, 61)]
+    x, y = 32.0, 32.0
+    for _ in range(_CHAOS_BURN_IN):
+        v = rng.choice(vertices)
+        x, y = (x + v[0]) / 2.0, (y + v[1]) / 2.0
+    emitted = 0
+    while max_points is None or emitted < max_points:
+        v = rng.choice(vertices)
+        x, y = (x + v[0]) / 2.0, (y + v[1]) / 2.0
+        emitted += 1
+        yield int(x), int(y)
+
+
+class SierpinskiTriangle(Scene):
+    frames = FPS * 12
+    POINTS_PER_FRAME = 40
+
+    def __init__(self, rng=None):
+        self.points = _sierpinski_points(rng=rng)
+        self.image = Image.new("RGB", (WIDTH, HEIGHT), BLACK)
+        self.total = 0
+
+    def frame(self, n):
+        px = self.image.load()
+        for _ in range(self.POINTS_PER_FRAME):
+            x, y = next(self.points)
+            px[x, y] = _depth_color(self.total % 200, 200, n * 0.001)
+            self.total += 1
+        return self.image.copy()
+
+
+# A 64px panel fits three carpet levels: 64 -> 21.3 -> 7.1 -> 2.4 px squares.
 _CARPET_MAX_LEVEL = 2
 
 
-def _run_carpet(matrix, duration=15):
-    """Sierpinski carpet that unfolds level by level with animation.
+class SierpinskiCarpet(Scene):
+    frames = FPS * 10
 
-    Each recursion level subdivides existing squares, filling in the pattern
-    progressively from level 0 up to :data:`_CARPET_MAX_LEVEL`.
-    """
-    start = time.time()
-    max_level = _CARPET_MAX_LEVEL
-    time_per_level = duration / (max_level + 1)
+    def level_alpha(self, level, n):
+        per = self.frames / (_CARPET_MAX_LEVEL + 1)
+        return _smoothstep((n - level * per) / (per * 0.7))
 
-    image = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-    pixels = image.load()
+    def frame(self, n):
+        img = Image.new("RGB", (WIDTH, HEIGHT), BLACK)
+        px = img.load()
 
-    def _draw_carpet_level(level, x, y, size, current_time):
-        """Recursively draw one level of the carpet with fade-in.
+        def carve(level, x, y, size):
+            third = size / 3.0
+            if third < 1.0:
+                return
+            fade = self.level_alpha(level, n)
+            if fade > 0:
+                r, g, b = _depth_color(level, _CARPET_MAX_LEVEL, 0.15 * level)
+                col = (int(r * fade), int(g * fade), int(b * fade))
+                for yy in range(int(round(y + third)), int(round(y + 2 * third))):
+                    for xx in range(int(round(x + third)), int(round(x + 2 * third))):
+                        px[xx, yy] = col
+            if level < _CARPET_MAX_LEVEL:
+                for row in range(3):
+                    for col_i in range(3):
+                        if row != 1 or col_i != 1:
+                            carve(level + 1, x + col_i * third, y + row * third, third)
 
-        ``x``, ``y`` and ``size`` are floats: keeping sub-square boundaries
-        exact and only rounding when painting means the three columns absorb
-        the remainder (21/21/22 px for a 64px parent) instead of integer
-        division truncating 64 to 63 and leaving a dead edge column.
-        """
-        if level < 0:
-            return
-        if should_stop():
-            return
-
-        # The center square of the 3x3 grid is "cut out" (drawn bright)
-        third = size / 3.0
-        if third < 1.0:
-            return
-
-        # Calculate fade based on when this level should appear
-        level_start = start + level * time_per_level
-        fade = min(1.0, max(0.0, (current_time - level_start) / (time_per_level * 0.7)))
-
-        if fade > 0:
-            color = _depth_color(level, max_level, hue_offset=0.15 * level)
-            r, g, b = color
-            r = int(r * fade)
-            g = int(g * fade)
-            b = int(b * fade)
-
-            # Fill center square
-            px0 = max(0, int(round(x + third)))
-            px1 = min(WIDTH, int(round(x + 2 * third)))
-            py0 = max(0, int(round(y + third)))
-            py1 = min(HEIGHT, int(round(y + 2 * third)))
-            for py in range(py0, py1):
-                for px in range(px0, px1):
-                    pixels[px, py] = (r, g, b)
-
-        # Recurse into the 8 surrounding sub-squares
-        if level < max_level:
-            for row in range(3):
-                for col in range(3):
-                    if row == 1 and col == 1:
-                        continue  # Skip center (it's the "hole")
-                    _draw_carpet_level(
-                        level + 1,
-                        x + col * third,
-                        y + row * third,
-                        third,
-                        current_time
-                    )
-
-    while time.time() - start < duration:
-        if should_stop():
-            return False
-        frame_start = time.time()
-
-        # Clear and redraw with current time for fade effects
-        image = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-        pixels = image.load()
-        _draw_carpet_level(0, 0.0, 0.0, float(WIDTH), time.time())
-
-        matrix.SetImage(image)
-
-        elapsed = time.time() - frame_start
-        sleep_time = FRAME_INTERVAL - elapsed
-        if sleep_time > 0:
-            time.sleep(sleep_time)
-
-    return True
+        carve(0, 0.0, 0.0, float(WIDTH))
+        return img
 
 
 # ---------------------------------------------------------------------------
-# Main entry point
+# Scene schedule and run loop
 # ---------------------------------------------------------------------------
+
+ORDER = ["dive", "tree", "julia", "fern", "dragon", "sierpinski", "carpet"]
+
+_session = {"scene": -1, "dives": 0, "rng": random.Random()}
+
+
+def make_scene(name, session=None):
+    s = session or _session
+    rng = s["rng"]
+    if name == "dive":
+        target = DIVES[s["dives"] % len(DIVES)]
+        s["dives"] += 1
+        return MandelbrotDive(target)
+    if name == "tree":
+        return SwayingTree(rng)
+    if name == "julia":
+        return JuliaMorph(rng.uniform(0, 2 * math.pi))
+    if name == "fern":
+        return BarnsleyFern(rng)
+    if name == "dragon":
+        return DragonCurve()
+    if name == "sierpinski":
+        return SierpinskiTriangle(rng)
+    return SierpinskiCarpet()
+
+
+def _pace(start):
+    rest = FRAME_INTERVAL - (time.monotonic() - start)
+    return rest <= 0 or interruptible_sleep(rest)
+
+
+def _play(matrix, duration):
+    s = _session
+    deadline = time.monotonic() + duration
+    index = (s["scene"] + 1) % len(ORDER)
+    current = make_scene(ORDER[index])
+    for _ in current.prepare():
+        pass
+    s["scene"] = index
+    fade_from = Image.new("RGB", (WIDTH, HEIGHT), BLACK)
+    upcoming = warming = None
+    n = 0
+    while time.monotonic() < deadline and not should_stop():
+        start = time.monotonic()
+        img = current.frame(n)
+        if n < FADE_FRAMES:
+            img = Image.blend(fade_from, img, _smoothstep((n + 1) / FADE_FRAMES))
+        matrix.SetImage(img)
+        n += 1
+        if upcoming is None and n >= current.frames - PREP_FRAMES:
+            upcoming = make_scene(ORDER[(index + 1) % len(ORDER)])
+            warming = upcoming.prepare()
+        if warming is not None:
+            for _ in range(PREP_STEPS):
+                if next(warming, StopIteration) is StopIteration:
+                    warming = None
+                    break
+        if n >= current.frames:
+            if warming is not None:
+                for _ in warming:
+                    pass
+            index = (index + 1) % len(ORDER)
+            s["scene"] = index
+            fade_from, current, upcoming, warming, n = img, upcoming, None, None, 0
+        if not _pace(start):
+            break
+
 
 def run(matrix, duration=60):
-    """Run the pixel fractal unfolding demo.
-
-    Cycles through multiple fractal types, each building itself on screen
-    progressively for a mesmerizing unfolding effect.
-    """
-    fractals = [
-        ("Sierpinski Triangle", _run_sierpinski),
-        ("Mandelbrot Zoom", _run_mandelbrot),
-        ("Dragon Curve", _run_dragon_curve),
-        ("Sierpinski Carpet", _run_carpet),
-    ]
-
-    # Divide time among fractals
-    time_per_fractal = duration / len(fractals)
-    start_time = time.time()
-
+    """Play fractal scenes for duration seconds, continuing from the last slot."""
     try:
-        for name, fractal_fn in fractals:
-            if should_stop():
-                break
-            if time.time() - start_time >= duration:
-                break
-
-            logger.debug("Fractal unfold: starting %s", name)
-
-            # Brief fade-to-black transition
-            image = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-            matrix.SetImage(image)
-            interruptible_sleep(0.3)
-
-            if should_stop():
-                break
-
-            remaining = duration - (time.time() - start_time)
-            frac_duration = min(time_per_fractal, remaining)
-            if frac_duration <= 0:
-                break
-
-            fractal_fn(matrix, duration=frac_duration)
-
+        _play(matrix, duration)
     except Exception as e:
-        logger.error("Error in fractal unfold: %s", e, exc_info=True)
+        logger.error("Error in fractal: %s", e, exc_info=True)
     finally:
         try:
             matrix.Clear()
