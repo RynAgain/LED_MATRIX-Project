@@ -1,6 +1,6 @@
 # LED Matrix Project
 
-A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles through 35 display features -- games, visualizations, info displays, and video playback. Auto-updates from GitHub, connects to WiFi, and runs unattended from boot. Control is via a USB gamepad and an on-matrix menu.
+A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles through 34 display features -- games, visualizations, info displays, and video playback. Auto-updates from GitHub, connects to WiFi, and runs unattended from boot. Control is via a USB gamepad and an on-matrix menu.
 
 ---
 
@@ -12,7 +12,7 @@ A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles t
 | Tic Tac Toe | AI vs AI on a 3x3 grid |
 | Snake | Third-person 3D chase camera, AI demo or gamepad; tap left/right to turn, release to rearm |
 | Pong | AI vs AI with increasing difficulty |
-| Breakout | Autonomous brick-breaking with AI paddle |
+| Super Breakout | Breakout across four faces of a rotating cube; the ball wraps between faces. AI demo or gamepad |
 | Pinball | Scrolling 64x192 table: bumpers, slings, drop targets, lock and 3-ball multiball, kickback, tilt; self-playing autopilot or flippers on the gamepad |
 | Billiards | 8-ball between two AI players: full rack, fouls and ball in hand, shot planning, match score |
 | Galaga | Classic arcade-style space shooter |
