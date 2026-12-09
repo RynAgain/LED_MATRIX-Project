@@ -44,7 +44,12 @@ One carousel slot plays a random scene from the holiday in progress, or the next
 
 | Holiday | Scenes |
 |---------|--------|
+| Valentine's Day (Feb 1-14) | Cupid shoots an arrow through a beating heart that fills red, with a candy-heart message |
+| St. Patrick's Day (Mar 1-17) | A rainbow paints itself into a pot of gold; coins slide down and a leprechaun tips his hat |
+| Easter (two weeks up to Easter Sunday) | The Easter Bunny hides painted eggs in a meadow; one hatches a chick wearing its shell |
+| Fourth of July (Jun 28-Jul 5) | A waving Stars and Stripes in front of red, white and blue fireworks over a sparkler crowd |
 | Halloween (Oct) | Carved jack-o'-lantern, dancing skeleton, giant staring eye |
+| Thanksgiving (Nov 1 to Thanksgiving Day) | A turkey struts through an autumn field, fans its tail and gobbles |
 | Christmas (Dec 1-26) | Santa's sleigh over a snowy town dropping presents down chimneys; a snowman that builds itself |
 | New Year (Dec 27-Jan 2) | Fireworks over a skyline with a HAPPY NEW YEAR finale; Times Square ball drop countdown |
 

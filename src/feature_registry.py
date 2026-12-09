@@ -71,9 +71,14 @@ FEATURE_MODULES = {
 # which picks from the upcoming holiday (src.display.holidays.HOLIDAYS), but
 # stay launchable on their own from the Demos and Lock Demo menus.
 HOLIDAY_MODULES = {
+    "cupid": "src.display.holidays.cupid",
+    "pot_of_gold": "src.display.holidays.pot_of_gold",
+    "egg_hunt": "src.display.holidays.egg_hunt",
+    "flag_wave": "src.display.holidays.flag_wave",
     "pumpkin": "src.display.pumpkin",
     "skeleton": "src.display.skeleton",
     "big_eye": "src.display.big_eye",
+    "turkey": "src.display.holidays.turkey",
     "santa_sleigh": "src.display.holidays.santa_sleigh",
     "snowman": "src.display.holidays.snowman",
     "fireworks": "src.display.holidays.fireworks",

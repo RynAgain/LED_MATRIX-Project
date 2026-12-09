@@ -1,4 +1,4 @@
-"""Tests for the holiday slot and its Christmas and New Year scenes."""
+"""Tests for the holiday slot and its scenes."""
 
 import importlib
 import json
@@ -9,7 +9,9 @@ from datetime import date
 import pytest
 
 from src.display import _shared, holidays
-from src.display.holidays import _scene, ball_drop, fireworks, santa_sleigh, snowman
+from src.display.holidays._scene import scale
+from src.display.holidays import (_scene, ball_drop, cupid, egg_hunt, fireworks, flag_wave, pot_of_gold,
+                                  santa_sleigh, snowman, turkey)
 from src.feature_registry import FEATURE_MODULES, HOLIDAY_MODULES, LAUNCHABLE_MODULES
 
 SCENES = [
@@ -17,7 +19,17 @@ SCENES = [
     (santa_sleigh.SantaSleigh, _scene.FPS * 30),
     (fireworks.Fireworks, fireworks.CYCLE),
     (ball_drop.BallDrop, ball_drop.CYCLE),
+    (cupid.Cupid, cupid.CYCLE),
+    (pot_of_gold.PotOfGold, pot_of_gold.CYCLE),
+    (egg_hunt.EggHunt, egg_hunt.CYCLE),
+    (flag_wave.FlagWave, flag_wave.CYCLE),
+    (turkey.Turkey, turkey.CYCLE),
 ]
+SCENE_CLASSES = {
+    snowman: snowman.Snowman, santa_sleigh: santa_sleigh.SantaSleigh, fireworks: fireworks.Fireworks,
+    ball_drop: ball_drop.BallDrop, cupid: cupid.Cupid, pot_of_gold: pot_of_gold.PotOfGold,
+    egg_hunt: egg_hunt.EggHunt, flag_wave: flag_wave.FlagWave, turkey: turkey.Turkey,
+}
 
 
 class _Recorder:
@@ -90,12 +102,26 @@ class TestCalendar:
         (date(2026, 12, 31), "new_year"),
         (date(2027, 1, 1), "new_year"),
         (date(2027, 1, 2), "new_year"),
-        (date(2027, 1, 3), "halloween"),
-        (date(2027, 6, 15), "halloween"),
+        (date(2027, 1, 3), "valentines"),
+        (date(2027, 2, 1), "valentines"),
+        (date(2027, 2, 14), "valentines"),
+        (date(2027, 2, 15), "st_patricks"),
+        (date(2027, 3, 17), "st_patricks"),
+        (date(2027, 3, 18), "easter"),
+        (date(2027, 3, 28), "easter"),
+        (date(2027, 3, 29), "july_4th"),
+        (date(2027, 6, 28), "july_4th"),
+        (date(2027, 7, 5), "july_4th"),
+        (date(2027, 7, 6), "halloween"),
         (date(2027, 10, 1), "halloween"),
         (date(2027, 10, 31), "halloween"),
-        (date(2027, 11, 1), "christmas"),
+        (date(2027, 11, 1), "thanksgiving"),
+        (date(2027, 11, 25), "thanksgiving"),
+        (date(2027, 11, 26), "christmas"),
         (date(2027, 11, 30), "christmas"),
+        (date(2028, 3, 20), "easter"),
+        (date(2028, 4, 3), "easter"),
+        (date(2028, 4, 16), "easter"),
     ])
     def test_current_or_upcoming_holiday(self, day, expected):
         assert holidays.current_holiday(day) == expected
@@ -115,9 +141,26 @@ class TestCalendar:
             assert holidays.current_holiday(day) in holidays.HOLIDAYS
             day = date.fromordinal(day.toordinal() + 1)
 
-    def test_windows_do_not_overlap(self):
-        spans = sorted(window(2026) for window, _ in holidays.HOLIDAYS.values())
+    @pytest.mark.parametrize("year", range(2026, 2060))
+    def test_windows_do_not_overlap(self, year):
+        spans = sorted(window(year) for window, _ in holidays.HOLIDAYS.values())
+        assert all(a[0] <= a[1] for a in spans)
         assert all(a[1] < b[0] for a, b in zip(spans, spans[1:]))
+
+    @pytest.mark.parametrize("year, sunday", [
+        (2026, date(2026, 4, 5)), (2027, date(2027, 3, 28)), (2028, date(2028, 4, 16)),
+        (2035, date(2035, 3, 25)), (2038, date(2038, 4, 25)), (2285, date(2285, 3, 22)),
+    ])
+    def test_easter_dates(self, year, sunday):
+        assert holidays.easter(year) == sunday
+
+    @pytest.mark.parametrize("year, day", [(2026, 26), (2027, 25), (2028, 23), (2029, 22), (2030, 28)])
+    def test_thanksgiving_is_the_fourth_thursday(self, year, day):
+        assert holidays.thanksgiving(year) == date(year, 11, day)
+
+    def test_easter_never_starts_before_st_patricks_ends(self):
+        first, last = holidays._easter_window(2285)
+        assert first == date(2285, 3, 18) and last == date(2285, 3, 22)
 
 
 class TestRegistry:
@@ -327,17 +370,15 @@ class TestEveryScene:
         imgs = _play_through(scene, 60, every=30)
         assert imgs[30].tobytes() != imgs[60].tobytes()
 
-    @pytest.mark.parametrize("module", [snowman, santa_sleigh, fireworks, ball_drop])
+    @pytest.mark.parametrize("module", list(SCENE_CLASSES), ids=lambda m: m.__name__.rsplit(".", 1)[-1])
     def test_run_plays_through_the_shared_loop(self, module, clock):
         rec = _Recorder()
         module.run(rec, duration=0.5)
         assert len(rec.images) >= 10 and rec.cleared == 1
 
-    @pytest.mark.parametrize("module", [snowman, santa_sleigh, fireworks, ball_drop])
+    @pytest.mark.parametrize("module", list(SCENE_CLASSES), ids=lambda m: m.__name__.rsplit(".", 1)[-1])
     def test_frame_cost_is_small(self, module):
-        cls = {snowman: snowman.Snowman, santa_sleigh: santa_sleigh.SantaSleigh,
-               fireworks: fireworks.Fireworks, ball_drop: ball_drop.BallDrop}[module]
-        scene = cls(random.Random(4))
+        scene = SCENE_CLASSES[module](random.Random(4))
         start = time.perf_counter()
         for _ in range(300):
             scene.update()
@@ -620,3 +661,233 @@ class TestBallDrop:
         img = self._at(ball_drop.T_ZERO + _scene.FPS).render()
         band = [img.getpixel((x, y)) for x in range(64) for y in range(42, 56)]
         assert sum(1 for r, g, b in band if r > 200 and g > 150) > 40
+
+
+def _scene_at(cls, tick, seed=1):
+    s = cls(random.Random(seed))
+    while s.tick < tick:
+        s.update()
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Valentine's: Cupid
+# ---------------------------------------------------------------------------
+
+class TestCupid:
+    def test_heart_mask_is_a_heart(self):
+        cells = set(cupid.heart_mask(12))
+        assert (0, 0) in cells and (0, 11) in cells and (0, 13) not in cells
+        assert (6, -6) in cells and (0, -12) not in cells
+
+    def test_beat_peaks_on_lub_then_dub(self):
+        period = 30
+        lub, dub, rest = cupid.beat(3, period), cupid.beat(9, period), cupid.beat(20, period)
+        assert lub > dub > rest
+
+    def test_arrow_is_loosed_then_hits_the_heart(self):
+        assert _scene_at(cupid.Cupid, cupid.T_SHOOT - 1).arrow_x is None
+        s = _scene_at(cupid.Cupid, cupid.T_SHOOT)
+        assert s.arrow_x is not None and s.hit_at is None
+        while s.hit_at is None:
+            s.update()
+        assert s.arrow_x >= cupid.ARROW_STOP and s.burst
+
+    def test_heart_fills_then_drains(self):
+        s = _scene_at(cupid.Cupid, cupid.T_SHOOT)
+        assert s.fill() == 0.0
+        while s.hit_at is None:
+            s.update()
+        for _ in range(cupid.FILL_TIME):
+            s.update()
+        assert s.fill() == 1.0
+        while s.tick < cupid.CYCLE - 1:
+            s.update()
+        assert s.fill() < 0.05
+
+    def test_message_shows_after_the_hit_and_advances(self):
+        s = _scene_at(cupid.Cupid, cupid.T_SHOOT)
+        assert s.text_alpha() == 0.0
+        first = s.message
+        while s.tick < cupid.CYCLE - cupid.DRAIN_TIME - 1:
+            s.update()
+        assert s.text_alpha() > 0.9
+        while s.tick != 0:
+            s.update()
+        assert s.message == (first + 1) % len(cupid.MESSAGES)
+
+    def test_cupid_flies_off_after_the_shot(self):
+        s = _scene_at(cupid.Cupid, cupid.CYCLE - 5)
+        x, y = s.cupid_pos()
+        assert x > cupid.WIDTH and y < cupid.HEART_CY
+
+
+# ---------------------------------------------------------------------------
+# St. Patrick's: pot of gold
+# ---------------------------------------------------------------------------
+
+class TestPotOfGold:
+    def test_rainbow_feet_land_on_the_hill_and_in_the_pot(self):
+        lx, ly = pot_of_gold.arc_point(0.0)
+        rx, ry = pot_of_gold.arc_point(1.0)
+        assert ly == ry == pot_of_gold.ARC_BASE and lx < rx
+        assert abs(rx - pot_of_gold.POT_X) <= 1
+
+    def test_rainbow_paints_left_to_right(self):
+        s = _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_ARC // 2)
+        prog = s.arc_progress()
+        assert 0.0 < prog < 1.0
+        assert _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_ARC).arc_progress() == 1.0
+        left = [p for x, y, p, c in s.arc if p < 0.1]
+        right = [p for x, y, p, c in s.arc if p > 0.9]
+        assert left and right and max(left) <= prog <= min(right)
+
+    def test_coins_slide_into_the_pot_and_heap_up(self):
+        assert _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_ARC).landed() == 0
+        s = _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_ARC + pot_of_gold.COIN_EVERY // 2)
+        (x, y, _spin), = s.coins()
+        assert x < pot_of_gold.ARC_CX and y < pot_of_gold.ARC_BASE
+        assert _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_POP).landed() == pot_of_gold.COINS
+
+    def test_leprechaun_pops_up_tips_his_hat_and_ducks_with_the_gold(self):
+        assert _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_POP - 1).leprechaun_rise() == 0.0
+        up = _scene_at(pot_of_gold.PotOfGold, pot_of_gold.TIPS[0] + pot_of_gold.TIP_TIME // 2)
+        assert up.leprechaun_rise() == 1.0 and up.hat_lift() > 0.9 and up.text_alpha() > 0.0
+        gone = _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_DUCK + pot_of_gold.POP_TIME)
+        assert gone.leprechaun_rise() == 0.0 and gone.landed() == 0
+
+    def test_gold_glints_in_the_pot(self):
+        s = _scene_at(pot_of_gold.PotOfGold, pot_of_gold.T_POP)
+        heap = [s.render().getpixel((pot_of_gold.POT_X + dx, pot_of_gold.POT_Y - 1)) for dx in (-2, 0, 2)]
+        assert all(r > 150 and g > 90 and b < 120 for r, g, b in heap)
+
+
+# ---------------------------------------------------------------------------
+# Easter: egg hunt
+# ---------------------------------------------------------------------------
+
+class TestEggHunt:
+    def test_bunny_drops_one_egg_at_each_spot(self):
+        assert len(egg_hunt.DROPS) == len(egg_hunt.SPOTS)
+        for i, t in enumerate(egg_hunt.DROPS):
+            s = _scene_at(egg_hunt.EggHunt, t)
+            x, _y, hopping = s.bunny()
+            assert x == egg_hunt.SPOTS[i] and not hopping and s.eggs_shown() == i + 1
+
+    def test_bunny_hops_off_the_panel(self):
+        s = _scene_at(egg_hunt.EggHunt, egg_hunt.T_GONE - 1)
+        assert s.bunny()[0] > egg_hunt.WIDTH - egg_hunt.BUNNY_W
+        assert _scene_at(egg_hunt.EggHunt, egg_hunt.T_GONE).bunny() is None
+
+    def test_hops_leave_the_ground(self):
+        start, end, *_ = egg_hunt.STEPS[0]
+        s = _scene_at(egg_hunt.EggHunt, (start + end) // 2)
+        _x, y, hopping = s.bunny()
+        assert hopping and y < egg_hunt.GROUND - egg_hunt.BUNNY_H + 1
+
+    def test_eggs_are_all_painted_differently(self):
+        s = egg_hunt.EggHunt(random.Random(3))
+        assert len({tuple(sorted(e.items())) for e in s.eggs}) == len(egg_hunt.SPOTS)
+
+    def test_eggs_are_repainted_each_round(self):
+        s = egg_hunt.EggHunt(random.Random(3))
+        before = s.eggs
+        while s.tick != egg_hunt.CYCLE - 1:
+            s.update()
+        s.update()
+        assert s.round == 1 and s.eggs != before
+
+    def test_egg_wobbles_cracks_then_hatches_a_chick(self):
+        assert _scene_at(egg_hunt.EggHunt, egg_hunt.T_WOBBLE - 1).wobble() == 0
+        assert any(_scene_at(egg_hunt.EggHunt, egg_hunt.T_WOBBLE + k).wobble() for k in range(8))
+
+        def chick_pixels(tick):
+            img = _scene_at(egg_hunt.EggHunt, tick).render()
+            x0 = egg_hunt.SPOTS[egg_hunt.HATCHER]
+            return sum(1 for x in range(x0 - 1, x0 + egg_hunt.EGG_W + 2) for y in range(40, egg_hunt.GROUND + 1)
+                       if img.getpixel((x, y)) == egg_hunt.CHICK_COLORS["y"])
+
+        assert chick_pixels(egg_hunt.T_HATCH - 1) == 0
+        assert chick_pixels(egg_hunt.T_HATCH + egg_hunt.HATCH_TIME) > 10
+
+    def test_greeting_and_fade_out(self):
+        assert _scene_at(egg_hunt.EggHunt, egg_hunt.T_TEXT).text_alpha() == 0.0
+        assert _scene_at(egg_hunt.EggHunt, egg_hunt.T_TEXT + egg_hunt.FPS).text_alpha() == 1.0
+        assert _scene_at(egg_hunt.EggHunt, egg_hunt.CYCLE - 1).scene_alpha() < 0.05
+
+
+# ---------------------------------------------------------------------------
+# Fourth of July: flag
+# ---------------------------------------------------------------------------
+
+class TestFlagWave:
+    def test_flag_has_thirteen_stripes_and_a_starry_canton(self):
+        stripes = [flag_wave.flag_color(flag_wave.FLAG_W - 1, v * flag_wave.STRIPE) for v in range(13)]
+        assert stripes == [flag_wave.RED if i % 2 == 0 else flag_wave.WHITE for i in range(13)]
+        canton = [flag_wave.flag_color(u, v) for u in range(flag_wave.CANTON_W) for v in range(flag_wave.CANTON_H)]
+        assert set(canton) == {flag_wave.BLUE, flag_wave.STAR} and canton.count(flag_wave.STAR) >= 40
+
+    def test_flag_ripples_more_away_from_the_pole(self):
+        s = flag_wave.FlagWave(random.Random(1))
+        near = [abs(s.wave(1)[0]) for s.tick in range(60)]
+        far = [abs(s.wave(flag_wave.FLAG_W - 1)[0]) for s.tick in range(60)]
+        assert max(far) > 2 * max(near) and max(far) <= flag_wave.WAVE_AMP + 0.1
+
+    def test_flag_moves_but_the_pole_stays(self):
+        a = _scene_at(flag_wave.FlagWave, 10).render()
+        b = _scene_at(flag_wave.FlagWave, 25).render()
+        assert a.crop((flag_wave.FLAG_X, 0, flag_wave.FLAG_X + flag_wave.FLAG_W, 64)).tobytes() != \
+            b.crop((flag_wave.FLAG_X, 0, flag_wave.FLAG_X + flag_wave.FLAG_W, 64)).tobytes()
+        assert a.getpixel((flag_wave.POLE_X, 40)) == b.getpixel((flag_wave.POLE_X, 40)) == flag_wave.POLE
+
+    def test_bursts_are_red_white_and_blue(self):
+        s = flag_wave.FlagWave(random.Random(1))
+        for hue in (0.1, 0.5, 0.9):
+            s.show.burst(32, 12, "peony", hue)
+        colors = {p.color for p in s.show.sparks}
+        assert colors <= set(flag_wave.SHOW_COLORS) | {(255, 255, 255)} and len(colors) >= 3
+
+    def test_greeting_only_after_the_finale(self):
+        assert _scene_at(flag_wave.FlagWave, flag_wave.TEXT_IN).text_alpha() == 0.0
+        assert _scene_at(flag_wave.FlagWave, flag_wave.TEXT_IN + flag_wave.FPS).text_alpha() == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Thanksgiving: turkey
+# ---------------------------------------------------------------------------
+
+class TestTurkey:
+    def test_walks_in_stops_and_walks_off(self):
+        start = _scene_at(turkey.Turkey, 1)
+        assert start.turkey_x() < 0 and start.walking()
+        mid = _scene_at(turkey.Turkey, turkey.T_FAN)
+        assert mid.turkey_x() == turkey.SPOT_X and not mid.walking()
+        end = _scene_at(turkey.Turkey, turkey.CYCLE - 1)
+        assert end.turkey_x() > turkey.WIDTH and end.walking()
+
+    def test_tail_fans_open_then_folds(self):
+        assert _scene_at(turkey.Turkey, turkey.T_FAN).fan() == 0.0
+        assert _scene_at(turkey.Turkey, turkey.T_FAN + turkey.FAN_TIME).fan() == 1.0
+        assert _scene_at(turkey.Turkey, turkey.T_LEAVE).fan() == 0.0
+
+    def test_open_fan_is_wide(self):
+        folded = _scene_at(turkey.Turkey, turkey.T_FAN).render()
+        open_ = _scene_at(turkey.Turkey, turkey.T_FAN + turkey.FAN_TIME).render()
+        cream = turkey.FEATHER_BANDS[0][1]
+
+        def tips(img):
+            return sum(1 for x in range(64) for y in range(64) if img.getpixel((x, y)) in (cream, scale(cream, 0.82)))
+
+        assert tips(open_) > 3 * max(1, tips(folded))
+
+    def test_gobbles_twice_with_a_bubble(self):
+        assert not _scene_at(turkey.Turkey, turkey.GOBBLES[0] - 1).gobbling()
+        for g in turkey.GOBBLES:
+            s = _scene_at(turkey.Turkey, g + 2)
+            assert s.gobbling()
+            img = s.render()
+            assert sum(1 for x in range(64) for y in range(20, 40) if img.getpixel((x, y)) == (255, 250, 235)) > 20
+
+    def test_message_after_the_first_gobble(self):
+        assert _scene_at(turkey.Turkey, turkey.GOBBLES[0]).text_alpha() == 0.0
+        assert _scene_at(turkey.Turkey, turkey.GOBBLES[1]).text_alpha() == 1.0

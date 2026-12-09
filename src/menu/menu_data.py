@@ -223,6 +223,9 @@ _DEMO_LABELS = {
     "dvd_logo": "DVD LOGO",
     "santa_sleigh": "SANTA",
     "ball_drop": "BALL DROP",
+    "pot_of_gold": "POT O GOLD",
+    "egg_hunt": "EGG HUNT",
+    "flag_wave": "FLAG WAVE",
 }
 
 
