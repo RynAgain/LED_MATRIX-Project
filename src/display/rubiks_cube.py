@@ -1,24 +1,25 @@
 """
-Rubik's Cube -- a speedcuber demo for the 64x64 LED matrix.
+Rubik's Cube -- a cuber at work on the 64x64 LED matrix.
 
-Each slot opens on a scrambled cube. After a short inspection the cube is
-solved by undoing the scramble, one eased turn at a time, while a ticker
-shows the move notation and a timer runs. A solve ends with a victory spin
-and sparkles, then the cube is scrambled again on screen for the next solve.
+The cube is scrambled on screen, inspected, then really solved with the
+layer-by-layer method (src/display/_cube.py): cross, corners, middle layer,
+then the top in four looks. The ticker shows the current step's moves in
+standard notation, the step name flashes as each one starts, and a timer
+runs. A solve ends with a victory spin and the move count.
 
-The cube is 26 cubies' worth of stickers on integer coordinates; a turn
-rotates the stickers of one layer. It renders as one convex box, or two
-during a turn, so painter's order is exact and the cut shows as plastic.
+It renders as one convex box, or two during a turn, so painter's order is
+exact and the cut shows as plastic.
 """
 
 import logging
 import math
 import random
+import threading
 import time
-from collections import namedtuple
 
 from PIL import Image, ImageDraw
 
+from src.display._cube import FACES, Cube, _axis, _dot, _plane_axes, facelets, notation, scramble, stages
 from src.display._fonts import _draw_text, _text_width
 from src.display._shared import interruptible_sleep, should_stop
 
@@ -28,12 +29,6 @@ WIDTH, HEIGHT = 64, 64
 FPS = 30
 FRAME_INTERVAL = 1.0 / FPS
 
-FACES = {
-    "U": (0, 1, 0), "D": (0, -1, 0),
-    "R": (1, 0, 0), "L": (-1, 0, 0),
-    "F": (0, 0, 1), "B": (0, 0, -1),
-}
-FACE_OF = {n: f for f, n in FACES.items()}
 COLOURS = {
     "U": (235, 235, 235), "D": (255, 205, 0),
     "F": (0, 185, 60), "B": (0, 70, 255),
@@ -49,95 +44,12 @@ CAMERA = 9.0            # camera distance from the cube centre
 CX, CY = 32, 31
 LIGHT = (-0.45, 0.65, 0.62)
 
-SCRAMBLE_LEN = 20
 INSPECT_FRAMES = FPS * 2
 CELEBRATE_FRAMES = FPS * 4
 SCRAMBLE_TURN = 5       # frames per quarter turn while scrambling on screen
-TPS_RANGE = (2.2, 4.0)  # solver speed in turns per second
-PAUSE_CHANCE = 0.2
-
-Move = namedtuple("Move", "face turns")  # turns: 1 clockwise, -1 anticlockwise, 2 half
-
-
-def notation(move):
-    return move.face + {1: "", -1: "'", 2: "2"}[move.turns]
-
-
-def inverse(move):
-    return Move(move.face, 2 if move.turns == 2 else -move.turns)
-
-
-def _axis(face):
-    return next(i for i, v in enumerate(FACES[face]) if v)
-
-
-def scramble(rng, length=SCRAMBLE_LEN):
-    """Random-move scramble with no redundant moves (no R R, no R L R)."""
-    moves = []
-    while len(moves) < length:
-        face = rng.choice("UDRLFB")
-        if moves and face == moves[-1].face:
-            continue
-        if (len(moves) >= 2 and _axis(face) == _axis(moves[-1].face) == _axis(moves[-2].face)):
-            continue
-        moves.append(Move(face, rng.choice((1, -1, 2))))
-    return moves
-
-
-def solution(moves):
-    return [inverse(m) for m in reversed(moves)]
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _quarter(v, n):
-    """v turned +90 degrees (right hand) about unit axis n, in integers."""
-    c = (n[1] * v[2] - n[2] * v[1], n[2] * v[0] - n[0] * v[2], n[0] * v[1] - n[1] * v[0])
-    d = _dot(n, v)
-    return (c[0] + n[0] * d, c[1] + n[1] * d, c[2] + n[2] * d)
-
-
-class Cube:
-    """Sticker state: each sticker is [cubie position, outward normal, colour face]."""
-
-    def __init__(self):
-        self.stickers = []
-        for face, n in FACES.items():
-            for a in (-1, 0, 1):
-                for b in (-1, 0, 1):
-                    u, v = _plane_axes(n)
-                    pos = tuple(n[i] + a * u[i] + b * v[i] for i in range(3))
-                    self.stickers.append([pos, n, face])
-
-    def apply(self, move):
-        n = FACES[move.face]
-        quarters = -move.turns % 4  # clockwise seen from outside is -90 degrees
-        for s in self.stickers:
-            if _dot(s[0], n) == 1:
-                for _ in range(quarters):
-                    s[0], s[1] = _quarter(s[0], n), _quarter(s[1], n)
-
-    def apply_all(self, moves):
-        for m in moves:
-            self.apply(m)
-
-    def solved(self):
-        return all(FACE_OF[n] == face for _, n, face in self.stickers)
-
-    def state(self):
-        return tuple(sorted((p, n, f) for p, n, f in self.stickers))
-
-
-def _plane_axes(n):
-    """Two unit axes spanning the plane perpendicular to axis-aligned n."""
-    i = next(k for k, v in enumerate(n) if v)
-    u, v = [0, 0, 0], [0, 0, 0]
-    u[(i + 1) % 3] = 1
-    v[(i + 2) % 3] = 1
-    return tuple(u), tuple(v)
-
+TPS_RANGE = (3.5, 5.5)  # solver speed in turns per second
+PAUSE_CHANCE = 0.08     # a hesitation between moves within a step
+LOOK_FRAMES = (12, 30)  # recognising the next step; its name is shown meanwhile
 
 # ---------------------------------------------------------------------------
 # Rendering
@@ -259,6 +171,22 @@ def _ease(t):
 # The show: inspect -> solve -> celebrate -> scramble -> inspect ...
 # ---------------------------------------------------------------------------
 
+class _Planner:
+    """Solves a copy of the cube on a worker thread so frames keep flowing."""
+
+    def __init__(self, cube):
+        self.result = None
+        self._thread = threading.Thread(target=self._work, args=(facelets(cube),), daemon=True)
+        self._thread.start()
+
+    def _work(self, state):
+        self.result = stages(state)
+
+    def wait(self):
+        self._thread.join()
+        return self.result
+
+
 class Show:
     def __init__(self, rng, best=None):
         self.rng = rng
@@ -269,6 +197,7 @@ class Show:
         self.sparkles = []
         self.solves = 0
         self.last_time = None
+        self.last_moves = 0
         self.new_best = False
         self.scroll = None
         self.moves = scramble(rng)
@@ -280,23 +209,40 @@ class Show:
         self.phase_tick = 0
         self.turn = None      # [move, frames done, frames total]
         self.wait = 0
-        if phase == "solve":
-            self.queue = solution(self.moves)
-            self.done = 0
+        self.done = 0
+        self.queue = []
+        if phase == "inspect":
+            self.planner = _Planner(self.cube)
+        elif phase == "solve":
+            self.plan = [(label, moves) for label, moves in self.planner.wait() if moves]
+            self.stage = -1
             self.timer = 0
             self.tps = self.rng.uniform(*TPS_RANGE)
+            self._next_stage()
         elif phase == "scramble":
             self.moves = scramble(self.rng)
             self.queue = list(self.moves)
-            self.done = 0
+
+    def _next_stage(self):
+        self.stage += 1
+        self.done = 0
+        if self.stage < len(self.plan):
+            self.queue = list(self.plan[self.stage][1])
+            self.wait = self.rng.randint(*LOOK_FRAMES)
+
+    @property
+    def stage_label(self):
+        if self.phase == "solve" and self.stage < len(self.plan):
+            return self.plan[self.stage][0]
+        return None
 
     @property
     def ticker(self):
         """Moves the ticker shows and the index of the current one."""
-        if self.phase == "inspect":
-            return solution(self.moves), -1
-        if self.phase == "solve":
-            return solution(self.moves), self.done
+        if self.phase == "solve" and self.stage < len(self.plan):
+            return self.plan[self.stage][1], self.done
+        if self.phase == "scramble":
+            return self.moves, self.done
         return [], -1
 
     def _turn_frames(self, move):
@@ -319,7 +265,7 @@ class Show:
             self.cube.apply(move)
             self.turn = None
             self.done += 1
-            if self.phase == "solve" and self.rng.random() < PAUSE_CHANCE:
+            if self.phase == "solve" and self.queue and self.rng.random() < PAUSE_CHANCE:
                 self.wait = self.rng.randint(3, 9)
 
     def update(self):
@@ -336,14 +282,12 @@ class Show:
                 self._enter("solve")
         elif self.phase == "solve":
             self.timer += 1
-            self._advance_turn()
             if not self.queue and self.turn is None:
-                self.solves += 1
-                self.last_time = self.timer
-                self.new_best = self.best is None or self.timer < self.best
-                if self.new_best:
-                    self.best = self.timer
-                self._enter("celebrate")
+                self._next_stage()
+            if self.stage < len(self.plan):
+                self._advance_turn()
+            else:
+                self._finish_solve()
         elif self.phase == "celebrate":
             if self.phase_tick < CELEBRATE_FRAMES - FPS:
                 for _ in range(2):
@@ -357,17 +301,32 @@ class Show:
             self._advance_turn()
             if not self.queue and self.turn is None:
                 self._enter("inspect")
-        moves, current = self.ticker
-        if moves:
-            _, starts, widths = _ticker_layout(moves)
-            i = min(max(current, 0), len(moves) - 1)
-            target = WIDTH / 2 - (starts[i] + widths[i] / 2)
-            self.scroll = target if self.scroll is None else self.scroll + (target - self.scroll) * 0.3
-        else:
-            self.scroll = None
+        self._scroll_ticker()
         for s in self.sparkles:
             s[2] -= 1
         self.sparkles = [s for s in self.sparkles if s[2] > 0]
+
+    def _finish_solve(self):
+        self.solves += 1
+        self.last_time = self.timer
+        self.last_moves = sum(len(m) for _, m in self.plan)
+        self.new_best = self.best is None or self.timer < self.best
+        if self.new_best:
+            self.best = self.timer
+        self._enter("celebrate")
+
+    def _scroll_ticker(self):
+        moves, current = self.ticker
+        if not moves:
+            self.scroll = None
+            return
+        _, starts, widths = _ticker_layout(moves)
+        i = min(max(current, 0), len(moves) - 1)
+        target = WIDTH / 2 - (starts[i] + widths[i] / 2)
+        if self.scroll is None or (self.phase == "solve" and current == 0 and self.wait):
+            self.scroll = target
+        else:
+            self.scroll += (target - self.scroll) * 0.3
 
     @property
     def pitch(self):
@@ -392,14 +351,15 @@ class Show:
         return img
 
     def _ticker(self, d):
-        if self.phase == "scramble":
-            _centre(d, "SCRAMBLE", 0, (200, 80, 80))
+        if self.phase == "inspect":
+            _centre(d, "INSPECT", 0, (120, 170, 255))
             return
         if self.phase == "celebrate":
             colour = (255, 220, 60) if (self.phase_tick // 8) % 2 else (120, 255, 140)
             _centre(d, "SOLVED!", 0, colour)
             return
-        if self.scroll is None:
+        if self.phase == "solve" and self.done == 0 and self.wait and self.turn is None:
+            _centre(d, self.stage_label, 0, (120, 255, 200))
             return
         moves, current = self.ticker
         labels, starts, widths = _ticker_layout(moves)
@@ -408,7 +368,7 @@ class Show:
             if px > WIDTH or px + widths[i] < 0:
                 continue
             if i < current:
-                colour = (60, 110, 60)
+                colour = (60, 110, 60) if self.phase == "solve" else (110, 50, 50)
             elif i == current:
                 colour = (255, 230, 80)
             else:
@@ -423,7 +383,7 @@ class Show:
                 colour = (255, 220, 60) if self.new_best else (230, 230, 230)
                 _centre(d, _clock(self.last_time), 57, colour)
             else:
-                _centre(d, f"{len(self.moves)} MOVES", 57, (150, 200, 255))
+                _centre(d, f"{self.last_moves} MOVES", 57, (150, 200, 255))
         elif self.phase == "inspect" and self.best is not None:
             _centre(d, "BEST " + _clock(self.best), 57, (120, 170, 255))
         elif self.phase == "inspect":
@@ -453,7 +413,7 @@ def _centre(d, text, y, colour):
 # Entry point
 # ---------------------------------------------------------------------------
 
-_session = {"best": None, "rng": random.Random()}
+_session = {"show": None, "best": None, "rng": random.Random()}
 
 
 def _pace(start):
@@ -462,9 +422,11 @@ def _pace(start):
 
 
 def run(matrix, duration=60):
-    """Solve scrambled cubes for duration seconds; the best time carries over."""
-    show = Show(_session["rng"], _session["best"])
+    """Scramble and solve for duration seconds; a solve in progress carries over."""
     try:
+        if _session["show"] is None:
+            _session["show"] = Show(_session["rng"], _session["best"])
+        show = _session["show"]
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline and not should_stop():
             start = time.monotonic()
@@ -474,8 +436,10 @@ def run(matrix, duration=60):
                 break
     except Exception as e:
         logger.error("Error in rubiks_cube: %s", e, exc_info=True)
+        _session["show"] = None
     finally:
-        _session["best"] = show.best
+        if _session["show"] is not None:
+            _session["best"] = _session["show"].best
         try:
             matrix.Clear()
         except Exception:
