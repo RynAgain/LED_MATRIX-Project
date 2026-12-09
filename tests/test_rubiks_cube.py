@@ -1,5 +1,5 @@
-"""Tests for the Rubik's cube demo: cube group invariants, notation, scrambles,
-exact two-block rendering, the inspect/solve/celebrate/scramble show, and the loop."""
+"""Tests for the Rubik's cube demo: exact two-block rendering, the
+inspect/solve/celebrate/scramble show around the real solver, and the loop."""
 
 import math
 import random
@@ -9,7 +9,8 @@ import pytest
 from PIL import ImageChops
 
 from src.display import _shared, rubiks_cube as rc
-from src.display.rubiks_cube import Cube, Move, FACES
+from src.display import _cube
+from src.display._cube import Cube, Move, FACES
 
 MOVES = [Move(f, t) for f in FACES for t in (1, -1, 2)]
 
@@ -32,6 +33,7 @@ class _Recorder:
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     _shared.clear_stop()
+    monkeypatch.setitem(rc._session, "show", None)
     monkeypatch.setitem(rc._session, "best", None)
     monkeypatch.setitem(rc._session, "rng", random.Random(11))
     yield
@@ -56,155 +58,12 @@ def clock(monkeypatch):
     return now
 
 
-def _where(cube, pos, normal):
-    """Colour face of the sticker at pos facing normal."""
-    return next(f for p, n, f in cube.stickers if p == pos and n == normal)
-
-
-def _cubies(cube):
-    by_pos = {}
-    for p, _, f in cube.stickers:
-        by_pos.setdefault(p, []).append(f)
-    return sorted(tuple(sorted(v)) for v in by_pos.values())
-
-
 def _run_show(show, until, limit=rc.FPS * 120):
     for _ in range(limit):
         show.update()
         if until(show):
             return show
     pytest.fail("show never reached the expected state")
-
-
-# ---------------------------------------------------------------------------
-# Cube state
-# ---------------------------------------------------------------------------
-
-class TestCube:
-    def test_new_cube_is_solved_with_54_unique_stickers(self):
-        c = Cube()
-        assert c.solved() and len(c.stickers) == 54
-        assert len({(p, n) for p, n, _ in c.stickers}) == 54
-
-    @pytest.mark.parametrize("move", MOVES, ids=rc.notation)
-    def test_move_is_a_bijection_that_unsolves(self, move):
-        c = Cube()
-        c.apply(move)
-        assert not c.solved()
-        assert len({(p, n) for p, n, _ in c.stickers}) == 54
-        assert {(p, n) for p, n, _ in c.stickers} == {(p, n) for p, n, _ in Cube().stickers}
-
-    @pytest.mark.parametrize("move", MOVES, ids=rc.notation)
-    def test_move_then_inverse_is_identity(self, move):
-        c = Cube()
-        c.apply(move)
-        c.apply(rc.inverse(move))
-        assert c.state() == Cube().state()
-
-    @pytest.mark.parametrize("face", FACES)
-    def test_orders(self, face):
-        quarter, half = Cube(), Cube()
-        seen = set()
-        for _ in range(4):
-            quarter.apply(Move(face, 1))
-            seen.add(quarter.state())
-        half.apply(Move(face, 2))
-        half.apply(Move(face, 2))
-        assert len(seen) == 4 and quarter.solved() and half.solved()
-
-    def test_half_turn_is_two_quarters(self):
-        a, b = Cube(), Cube()
-        a.apply(Move("R", 2))
-        b.apply_all([Move("R", 1), Move("R", 1)])
-        assert a.state() == b.state()
-
-    @pytest.mark.parametrize("move, src, dst", [
-        # Standard notation: a clockwise turn as seen looking at that face.
-        ("R", ((1, 0, 1), (0, 0, 1)), ((1, 1, 0), (0, 1, 0))),     # R: front -> up
-        ("L", ((-1, 0, 1), (0, 0, 1)), ((-1, -1, 0), (0, -1, 0))),  # L: front -> down
-        ("U", ((0, 1, 1), (0, 0, 1)), ((-1, 1, 0), (-1, 0, 0))),   # U: front -> left
-        ("D", ((0, -1, 1), (0, 0, 1)), ((1, -1, 0), (1, 0, 0))),   # D: front -> right
-        ("F", ((0, 1, 1), (0, 1, 0)), ((1, 0, 1), (1, 0, 0))),     # F: up -> right
-        ("B", ((0, 1, -1), (0, 1, 0)), ((-1, 0, -1), (-1, 0, 0))),  # B: up -> left
-    ])
-    def test_clockwise_matches_standard_notation(self, move, src, dst):
-        c = Cube()
-        colour = _where(c, *src)
-        c.apply(Move(move, 1))
-        assert _where(c, *dst) == colour
-
-    def test_centres_never_move_and_cubies_stay_whole(self):
-        rng = random.Random(3)
-        c = Cube()
-        for _ in range(200):
-            c.apply(rng.choice(MOVES))
-        for face, n in FACES.items():
-            assert _where(c, n, n) == face
-        assert _cubies(c) == _cubies(Cube())
-
-    def test_moves_commute_only_on_the_same_axis(self):
-        def after(*moves):
-            c = Cube()
-            c.apply_all(moves)
-            return c.state()
-        assert after(Move("R", 1), Move("L", 1)) == after(Move("L", 1), Move("R", 1))
-        assert after(Move("R", 1), Move("U", 1)) != after(Move("U", 1), Move("R", 1))
-
-    def test_sexy_move_has_order_six(self):
-        c = Cube()
-        seq = [Move("R", 1), Move("U", 1), Move("R", -1), Move("U", -1)]
-        for i in range(6):
-            c.apply_all(seq)
-            assert c.solved() == (i == 5)
-
-
-# ---------------------------------------------------------------------------
-# Notation and scrambles
-# ---------------------------------------------------------------------------
-
-class TestNotation:
-    @pytest.mark.parametrize("move, text, inv", [
-        (Move("R", 1), "R", Move("R", -1)),
-        (Move("U", -1), "U'", Move("U", 1)),
-        (Move("F", 2), "F2", Move("F", 2)),
-    ])
-    def test_notation_and_inverse(self, move, text, inv):
-        assert rc.notation(move) == text and rc.inverse(move) == inv
-
-    @pytest.mark.parametrize("seed", range(20))
-    def test_scramble_has_no_redundant_moves(self, seed):
-        moves = rc.scramble(random.Random(seed))
-        assert len(moves) == rc.SCRAMBLE_LEN
-        assert all(m.turns in (1, -1, 2) for m in moves)
-        for a, b in zip(moves, moves[1:]):
-            assert a.face != b.face
-        for a, b, c in zip(moves, moves[1:], moves[2:]):
-            assert not (rc._axis(a.face) == rc._axis(b.face) == rc._axis(c.face))
-
-    def test_scramble_is_reproducible_and_actually_scrambles(self):
-        a, b = rc.scramble(random.Random(5)), rc.scramble(random.Random(5))
-        assert a == b
-        c = Cube()
-        c.apply_all(a)
-        assert not c.solved()
-
-    @pytest.mark.parametrize("seed", range(10))
-    def test_solution_undoes_the_scramble(self, seed):
-        moves = rc.scramble(random.Random(seed), length=30)
-        c = Cube()
-        c.apply_all(moves)
-        c.apply_all(rc.solution(moves))
-        assert c.solved()
-
-    def test_solution_is_reversed_inverses(self):
-        moves = [Move("R", 1), Move("U", 2), Move("F", -1)]
-        assert rc.solution(moves) == [Move("F", 1), Move("U", 2), Move("R", -1)]
-
-    def test_plane_axes_are_perpendicular_units(self):
-        for n in FACES.values():
-            u, v = rc._plane_axes(n)
-            assert rc._dot(u, n) == rc._dot(v, n) == rc._dot(u, v) == 0
-            assert rc._dot(u, u) == rc._dot(v, v) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +92,7 @@ class TestRender:
         for n in FACES.values():
             v = (1, 2, 3)
             got = rc._rotate(v, n, math.pi / 2)
-            assert all(abs(a - b) < 1e-9 for a, b in zip(got, rc._quarter(v, n)))
+            assert all(abs(a - b) < 1e-9 for a, b in zip(got, _cube._quarter(v, n)))
 
     def test_three_faces_and_27_stickers_visible_from_a_corner(self):
         d = _CountingDraw()
@@ -246,7 +105,7 @@ class TestRender:
         bodies = [f for f in d.fills if max(f) < 40]
         assert len(bodies) >= 5   # both blocks show sides, and the cut face is plastic
 
-    @pytest.mark.parametrize("move", MOVES, ids=rc.notation)
+    @pytest.mark.parametrize("move", MOVES, ids=_cube.notation)
     def test_turn_animation_ends_on_the_new_state(self, move):
         animated = _image(Cube(), move, -move.turns * math.pi / 2)
         after = Cube()
@@ -292,8 +151,8 @@ class TestShow:
     def test_starts_scrambled_and_inspecting(self):
         show = rc.Show(random.Random(1))
         assert show.phase == "inspect" and not show.cube.solved()
-        moves, current = show.ticker
-        assert moves == rc.solution(show.moves) and current == -1
+        assert show.ticker == ([], -1)
+        assert show.stage_label is None
 
     def test_inspection_then_solve(self):
         show = rc.Show(random.Random(1))
@@ -304,20 +163,49 @@ class TestShow:
     def test_solve_ends_solved_and_records_best(self):
         show = rc.Show(random.Random(1))
         _run_show(show, lambda s: s.phase == "celebrate")
-        assert show.cube.solved() and show.done == rc.SCRAMBLE_LEN
+        assert show.cube.solved() and show.last_moves == sum(len(m) for _, m in show.plan)
         assert show.best == show.last_time == show.timer and show.new_best and show.solves == 1
 
-    def test_ticker_follows_the_solve(self):
+    def test_solve_plays_the_solver_plan(self):
         show = rc.Show(random.Random(1))
-        _run_show(show, lambda s: s.phase == "solve" and s.done == 3)
-        moves, current = show.ticker
-        assert current == 3 and moves[current] == rc.solution(show.moves)[3]
+        start = show.cube.state()
+        _run_show(show, lambda s: s.phase == "solve")
+        cube = Cube()
+        cube.stickers = [list(x) for x in show.cube.stickers]
+        assert cube.state() == start
+        assert [label for label, _ in show.plan] == [label for label, m in _cube.solve(cube) if m]
 
-    def test_solve_time_tracks_turn_speed(self):
+    def test_ticker_follows_the_current_stage(self):
+        show = rc.Show(random.Random(1))
+        _run_show(show, lambda s: s.phase == "solve" and s.stage == 2 and s.done == 3)
+        moves, current = show.ticker
+        assert current == 3 and moves == show.plan[2][1] and show.stage_label == show.plan[2][0]
+
+    def test_each_stage_opens_with_a_look_showing_its_name(self, monkeypatch):
+        texts = []
+        monkeypatch.setattr(rc, "_centre", lambda d, text, y, colour: texts.append(text))
+        show = rc.Show(random.Random(1))
+        _run_show(show, lambda s: s.phase == "solve")
+        labels = []
+        while show.phase == "solve":
+            if show.done == 0 and show.wait and show.turn is None:
+                texts.clear()
+                show.render()
+                if texts[0] not in labels:
+                    labels.append(texts[0])
+            show.update()
+        assert labels == [label for label, _ in show.plan]
+
+    def test_scramble_ticker_shows_the_scramble(self):
+        show = rc.Show(random.Random(1))
+        _run_show(show, lambda s: s.phase == "scramble" and s.done == 4)
+        assert show.ticker == (show.moves, 4)
+
+    def test_solve_time_is_human(self):
         show = rc.Show(random.Random(4))
         _run_show(show, lambda s: s.phase == "celebrate")
-        seconds = show.last_time / rc.FPS
-        assert rc.SCRAMBLE_LEN / rc.TPS_RANGE[1] * 0.8 < seconds < rc.SCRAMBLE_LEN / rc.TPS_RANGE[0] * 2
+        tps = show.last_moves / (show.last_time / rc.FPS)
+        assert 2.0 < tps < rc.TPS_RANGE[1]
 
     def test_half_turns_take_longer(self):
         show = rc.Show(random.Random(1))
@@ -385,13 +273,13 @@ class TestShow:
         for _ in range(rc.FPS * 3):
             show.update()
             show.render()
-        assert f"{rc.SCRAMBLE_LEN} MOVES" in texts and "SOLVED!" in texts
+        assert f"{show.last_moves} MOVES" in texts and "SOLVED!" in texts and "INSPECT" in texts
         _run_show(show, lambda s: s.phase == "scramble")
         show.render()
         _run_show(show, lambda s: s.phase == "inspect")
         texts.clear()
         show.render()
-        assert texts == ["BEST " + rc._clock(show.best)]
+        assert texts == ["INSPECT", "BEST " + rc._clock(show.best)]
 
     def test_frame_cost_is_small(self):
         show = rc.Show(random.Random(13))
@@ -413,13 +301,18 @@ class TestRun:
         rc.run(rec, duration=1.0)
         assert rc.FPS <= len(rec.images) <= rc.FPS + 1 and rec.cleared == 1
 
-    def test_each_slot_opens_scrambled_and_best_carries_over(self, clock):
-        rc.run(_Recorder(), duration=40)
-        best = rc._session["best"]
-        assert best is not None
-        rec = _Recorder()
-        rc.run(rec, duration=0.1)
-        assert rc._session["best"] <= best
+    def test_show_and_best_carry_over_between_slots(self, clock):
+        rc.run(_Recorder(), duration=60)
+        show, best = rc._session["show"], rc._session["best"]
+        assert best is not None and best == show.best
+        tick = show.tick
+        rc.run(_Recorder(), duration=1)
+        assert rc._session["show"] is show and show.tick > tick
+
+    def test_a_crash_drops_the_show(self, clock, monkeypatch):
+        monkeypatch.setattr(rc.Show, "render", lambda self: 1 / 0)
+        rc.run(_Recorder(), duration=1)
+        assert rc._session["show"] is None
 
     def test_stop_ends_the_slot(self, clock):
         rec = _Recorder(stop_after=5)
