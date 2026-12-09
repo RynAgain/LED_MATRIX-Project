@@ -1,241 +1,197 @@
-"""The hero and the little brain that drives them.
+"""The hero: grid moves, eased position, and the autopilot that plays the floor."""
 
-The AI is a priority list rather than a planner, because a watchable
-crawl needs legible intent: fight what is biting you, grab what is near,
-fetch the key, open the way, take the stairs.
-"""
-
-import math
 from collections import deque
 
 from .constants import (
-    HERO_MAX_HP, HERO_SPEED, HERO_TURN, ATTACK_RANGE, ATTACK_ARC,
-    ATTACK_COOLDOWN, ATTACK_DAMAGE, POTION_HEAL, MAX_POTIONS, LOW_HP,
-    T_LOCKED, T_DOOR, MAP_W, MAP_H,
+    DIRS, T_DOOR, T_LOCKED, T_STAIRS, STEP_TIME, TURN_TIME, ATTACK_TIME, ATTACK_HIT,
+    DRINK_TIME, THINK_TIME, HERO_MAX_HP, POTION_HEAL, MAX_POTIONS, LOW_HP, SIGHT,
 )
+from .entities import ease
+
+BLOCKED_WAIT = 0.25
+
+
+def facing_of(dx, dy):
+    return DIRS.index((dx, dy))
 
 
 class Hero:
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-        self.heading = 0.0
+    def __init__(self, x, y, facing=0):
+        self.x, self.y = int(x), int(y)
+        self.facing = facing
         self.hp = HERO_MAX_HP
         self.gold = 0
-        self.potions = 0
+        self.potions = 1
         self.has_key = False
-        self.iframes = 0.0
-        self.hurt_flash = 0.0     # renderer: red vignette
-        self.swing = 0.0          # renderer: attack arc, counts down
-        self.attack_cd = 0.0
+        self.action = None        # (kind, elapsed, duration, data)
+        self.think = THINK_TIME
+        self.walked = 0.0         # distance walked, drives the hand bob
+        self.hurt = 0.0           # seconds left on the red flash
+        self.idle = 0.0           # seconds since the hero last did something
 
+    def place(self, x, y, facing):
+        self.x, self.y, self.facing = int(x), int(y), facing
+        self.action = None
+        self.think = THINK_TIME
 
-def _angle_diff(a, b):
-    return (a - b + math.pi) % math.tau - math.pi
+    # -- queries ---------------------------------------------------------------
+    @property
+    def kind(self):
+        return self.action[0] if self.action else None
 
+    @property
+    def progress(self):
+        if not self.action:
+            return 0.0
+        return min(1.0, self.action[1] / self.action[2])
 
-class HeroAI:
-    """Drives the hero one decision at a time."""
+    def in_transit(self):
+        """True while a step is too young for the hero to count as arrived."""
+        return self.kind == "step" and self.progress < 0.5
 
-    def __init__(self):
-        self.path = []            # remaining waypoint tiles
-        self.goal = None          # ("pickup", obj) / ("stairs",) / ("wander", tile)
-        self.replan_t = 0.0
-        self.stuck_t = 0.0
-        self._last_pos = None
+    def occupies(self, cell):
+        if (self.x, self.y) == cell:
+            return True
+        return self.kind == "step" and self.action[3] == cell
 
-    # -- pathfinding ----------------------------------------------------------
-    def _passable(self, game, x, y, with_key):
-        t = game.floor.tile(x, y)
-        if t == T_LOCKED and not with_key:
-            return False
-        return not (t == 0)       # walls only; doors open on contact
+    def front(self):
+        dx, dy = DIRS[self.facing]
+        return self.x + dx, self.y + dy
 
-    def _bfs(self, game, start, targets, with_key):
-        """Shortest path to the nearest of ``targets``. Returns tile list."""
-        targets = set(targets)
-        if not targets:
+    def pos(self):
+        """Float position of the hero's centre, steps eased."""
+        x, y = self.x + 0.5, self.y + 0.5
+        if self.kind == "step":
+            fx, fy = self.action[3]
+            k = ease(self.progress)
+            x = fx + 0.5 + (x - fx - 0.5) * k
+            y = fy + 0.5 + (y - fy - 0.5) * k
+        return x, y
+
+    # -- actions ---------------------------------------------------------------
+    def _start(self, kind, duration, data=None):
+        self.action = (kind, 0.0, duration, data)
+        self.idle = 0.0
+
+    def update(self, game, dt):
+        self.hurt = max(0.0, self.hurt - dt)
+        if self.action is None:
+            self.idle += dt
+            self.think -= dt
+            if self.think <= 0:
+                self.decide(game)
+            return
+        kind, t, duration, data = self.action
+        before = t / duration
+        t += dt
+        self.action = (kind, t, duration, data)
+        if kind == "step":
+            self.walked += dt / duration
+        if kind == "attack" and before < ATTACK_HIT <= t / duration:
+            game.strike(self.front())
+        if t >= duration:
+            self.action = None
+            self.think = THINK_TIME
+            if kind == "step":
+                self.think = 0.0
+                game.arrive(self)
+            elif kind == "drink":
+                self.potions -= 1
+                self.hp = min(HERO_MAX_HP, self.hp + POTION_HEAL)
+                game.event("drink")
+
+    def heal_room(self):
+        return self.potions < MAX_POTIONS
+
+    def decide(self, game):
+        if self.hp <= LOW_HP and self.potions > 0:
+            return self._start("drink", DRINK_TIME)
+        foe = game.adjacent_monster(self)
+        if foe is not None:
+            want = facing_of(foe.x - self.x, foe.y - self.y)
+            if want == self.facing:
+                return self._start("attack", ATTACK_TIME)
+            return self._turn_toward(want)
+        path = self.plan(game)
+        if not path:
+            self.think = BLOCKED_WAIT
             return None
-        seen = {start: None}
+        nxt = path[0]
+        want = facing_of(nxt[0] - self.x, nxt[1] - self.y)
+        if want != self.facing:
+            return self._turn_toward(want)
+        door = game.fm.doors.get(nxt)
+        if door is not None and not door.passable:
+            if not door.opening:
+                game.open_door(nxt)
+            self.think = BLOCKED_WAIT
+            return None
+        if game.occupied(nxt):
+            self.think = BLOCKED_WAIT
+            return None
+        self._start("step", STEP_TIME, (self.x, self.y))
+        self.x, self.y = nxt
+        return None
+
+    def _turn_toward(self, want):
+        delta = (want - self.facing) % 4
+        turn = 1 if delta in (1, 2) else -1
+        self.facing = (self.facing + turn) % 4
+        self._start("turn", TURN_TIME, turn)
+
+    # -- planning ----------------------------------------------------------------
+    def passable(self, game, cell):
+        t = game.fm.tile(*cell)
+        if t == T_LOCKED:
+            return self.has_key
+        return t == T_DOOR or not game.fm.is_solid(*cell)
+
+    def plan(self, game):
+        """Path (excluding the hero's cell) to the most pressing goal."""
+        start = (self.x, self.y)
+        prev = {start: None}
+        order = [start]
         q = deque([start])
         while q:
             cur = q.popleft()
-            if cur in targets:
-                path = []
-                while cur is not None:
-                    path.append(cur)
-                    cur = seen[cur]
-                return path[::-1]
-            x, y = cur
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                nxt = (x + dx, y + dy)
-                if nxt in seen:
-                    continue
-                if not (0 <= nxt[0] < MAP_W and 0 <= nxt[1] < MAP_H):
-                    continue
-                if not self._passable(game, nxt[0], nxt[1], with_key):
-                    continue
-                seen[nxt] = cur
-                q.append(nxt)
-        return None
+            for dx, dy in DIRS:
+                nxt = (cur[0] + dx, cur[1] + dy)
+                if nxt not in prev and self.passable(game, nxt):
+                    prev[nxt] = cur
+                    order.append(nxt)
+                    q.append(nxt)
+        dist = {start: 0}
+        for cell in order[1:]:
+            dist[cell] = dist[prev[cell]] + 1
+        goal = self._goal(game, dist)
+        if goal is None:
+            return None
+        path = []
+        while goal != start:
+            path.append(goal)
+            goal = prev[goal]
+        return path[::-1]
 
-    # -- goal selection ---------------------------------------------------------
-    def _choose_goal(self, game):
-        hero = game.hero
-        start = (int(hero.x), int(hero.y))
+    def _goal(self, game, dist):
+        def near(cells, limit):
+            options = [(dist[c], c) for c in cells if c in dist and dist[c] <= limit]
+            return min(options)[1] if options else None
 
-        # Loot first: nearest reachable pickup (skip potions when full).
-        live = [p for p in game.pickups if not p.taken
-                and not (p.kind == "potion" and hero.potions >= MAX_POTIONS)]
-        if live:
-            path = self._bfs(game, start,
-                             [(int(p.x), int(p.y)) for p in live],
-                             hero.has_key)
-            if path:
-                return ("loot",), path
-
-        # Then the stairs (via the key, which is a pickup handled above).
-        path = self._bfs(game, start, [game.floor.stairs], hero.has_key)
-        if path:
-            return ("stairs",), path
-
-        # Nothing reachable (waiting on the key): pace the open area.
-        return None, None
-
-    # -- per-tick drive -----------------------------------------------------------
-    def update(self, game, dt):
-        hero = game.hero
-        hero.attack_cd = max(0.0, hero.attack_cd - dt)
-        hero.swing = max(0.0, hero.swing - dt)
-        hero.iframes = max(0.0, hero.iframes - dt)
-        hero.hurt_flash = max(0.0, hero.hurt_flash - dt)
-
-        # Emergency swig.
-        if hero.hp <= LOW_HP and hero.potions > 0:
-            hero.potions -= 1
-            hero.hp = min(HERO_MAX_HP, hero.hp + POTION_HEAL)
-            game.events.append("potion")
-
-        # Combat beats navigation.
-        target = self._nearest_enemy(game, limit=2.6)
-        if target is not None:
-            self._fight(game, target, dt)
-            return
-
-        # Navigation.
-        self.replan_t -= dt
-        if not self.path or self.replan_t <= 0.0:
-            self.goal, path = self._choose_goal(game)
-            self.path = path[1:] if path else []
-            self.replan_t = 1.5
-        self._follow_path(game, dt)
-
-    def _nearest_loot(self, game, limit):
-        hero = game.hero
-        best, best_d = None, limit
-        for p in game.pickups:
-            if p.taken:
-                continue
-            if p.kind == "potion" and hero.potions >= MAX_POTIONS:
-                continue
-            d = math.hypot(p.x - hero.x, p.y - hero.y)
-            if d < best_d:
-                best, best_d = p, d
-        return best
-
-    def _nearest_enemy(self, game, limit):
-        best, best_d = None, limit
-        for e in game.enemies:
-            if e.dead:
-                continue
-            d = math.hypot(e.x - game.hero.x, e.y - game.hero.y)
-            if d < best_d and game.line_of_sight(game.hero.x, game.hero.y,
-                                                 e.x, e.y):
-                best, best_d = e, d
-        return best
-
-    def _fight(self, game, enemy, dt):
-        hero = game.hero
-        dx = enemy.x - hero.x
-        dy = enemy.y - hero.y
-        dist = math.hypot(dx, dy)
-        want = math.atan2(dy, dx)
-        self._turn_toward(hero, want, dt)
-
-        facing = abs(_angle_diff(want, hero.heading)) < ATTACK_ARC
-        if dist > ATTACK_RANGE * 0.85:
-            self._step(game, hero.heading, dt)
-        if dist <= ATTACK_RANGE and facing and hero.attack_cd <= 0.0:
-            enemy.hit(ATTACK_DAMAGE)
-            hero.attack_cd = ATTACK_COOLDOWN
-            hero.swing = 0.22
-            game.events.append("swing")
-            if enemy.dead:
-                game.on_enemy_killed(enemy)
-
-    def _follow_path(self, game, dt):
-        hero = game.hero
-        if not self.path:
-            # BFS paths are tile-granular, so loot in the CURRENT tile
-            # produces an empty path while still sitting outside the
-            # pickup radius. Steer at the item itself for the last yard.
-            near = self._nearest_loot(game, limit=2.0)
-            if near is not None:
-                dx, dy = near.x - hero.x, near.y - hero.y
-                want = math.atan2(dy, dx)
-                self._turn_toward(hero, want, dt)
-                if abs(_angle_diff(want, hero.heading)) < 1.2:
-                    self._step(game, want, dt)
-            return
-        tx, ty = self.path[0]
-        gx, gy = tx + 0.5, ty + 0.5
-        dx, dy = gx - hero.x, gy - hero.y
-        if math.hypot(dx, dy) < 0.30:
-            self.path.pop(0)
-            return
-        want = math.atan2(dy, dx)
-        self._turn_toward(hero, want, dt)
-        # Move only when roughly facing the waypoint: the camera IS the
-        # gameplay here, and gliding sideways reads as broken.
-        if abs(_angle_diff(want, hero.heading)) < 0.9:
-            self._step(game, want, dt)
-
-        # Stuck detector: replan if barely moving.
-        pos = (round(hero.x, 2), round(hero.y, 2))
-        if self._last_pos == pos:
-            self.stuck_t += dt
-            if self.stuck_t > 1.0:
-                self.path = []
-                self.stuck_t = 0.0
-        else:
-            self.stuck_t = 0.0
-        self._last_pos = pos
-
-    def _turn_toward(self, hero, want, dt):
-        diff = _angle_diff(want, hero.heading)
-        step = HERO_TURN * dt
-        if abs(diff) <= step:
-            hero.heading = want
-        else:
-            hero.heading += step if diff > 0 else -step
-        hero.heading %= math.tau
-
-    def _step(self, game, ang, dt):
-        hero = game.hero
-        step = HERO_SPEED * dt
-        nx = hero.x + math.cos(ang) * step
-        ny = hero.y + math.sin(ang) * step
-        # Knock on doors from a bit away so they start sliding early, and
-        # wait at a distance where the camera still reads them as doors
-        # instead of walking nose-first into a wall of texels.
-        ax = hero.x + math.cos(ang) * 0.9
-        ay = hero.y + math.sin(ang) * 0.9
-        game.touch_doors(ax, ay)
-        fm = game.floor
-        door = fm.doors.get((int(ax), int(ay)))
-        if door is not None and door.opening and not door.passable:
-            return
-        if not fm.is_solid(int(nx), int(hero.y)):
-            hero.x = nx
-        if not fm.is_solid(int(hero.x), int(ny)):
-            hero.y = ny
+        hunt = [(m.x, m.y) for m in game.monsters if m.alive and m.awake]
+        loot = [(p.x, p.y) for p in game.pickups
+                if p.kind != "potion" or self.heal_room() or self.hp < HERO_MAX_HP]
+        for cells, limit in ((hunt, SIGHT), (loot, SIGHT)):
+            goal = near(cells, limit)
+            if goal is not None:
+                return goal
+        if not self.has_key:
+            keys = [(p.x, p.y) for p in game.pickups if p.kind == "key"]
+            goal = near(keys, 10 ** 6)
+            if goal is not None:
+                return goal
+        if self.has_key or game.fm.key_pos is None:
+            stairs = [c for c in dist if game.fm.tile(*c) == T_STAIRS]
+            goal = near(stairs, 10 ** 6)
+            if goal is not None:
+                return goal
+        return near(loot, 10 ** 6)

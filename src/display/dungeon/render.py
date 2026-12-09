@@ -1,547 +1,483 @@
-"""Raycast renderer: textured walls, fog, sprites, HUD.
+"""Pixels for the dungeon: an isometric view with lit floors, tall walls and sprites.
 
-Per-frame cost model: 64 DDA casts in pure Python (cheap: grid is
-24x24), then one cached 1px strip paste per column, one paste per
-visible sprite slice, and a handful of HUD draws. Texture scaling is
-cached by (texture, column, height, band), so after a second or two of
-play almost every strip is a dict hit.
+The floor, its glow and the light layer live in grid space, so each frame
+projects them to the screen with one affine transform apiece -- PIL does
+that in C. Walls and sprites are then painted back to front (by x + y) on
+top, each tinted by the light at its cell. Cells the hero has seen but
+cannot currently see are dimmed; cells never seen stay black.
 """
 
 import math
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from src.display._fonts import _draw_text, _text_width
-from .constants import (
-    WIDTH, HEIGHT, FOV, MAX_DEPTH, WALL_SCALE, TEX_SIZE, SHADE_BANDS,
-    SIDE_DIM, FOG_BASE, FOG_STEP, FOG_MIN, FLICKER_DEPTH, FLICKER_HZ,
-    CEILING, FLOOR_NEAR, FLOOR_FAR, T_WALL, T_DOOR, T_LOCKED, T_STAIRS,
-    PHASE_DESCEND, PHASE_DEATH, DESCEND_TIME, DEATH_TIME, HERO_MAX_HP,
+from src.display._utils import DIGITS
+from .art import (
+    BANNER, CRACK, FLAMES, HERO, LIGHT_RES, MOSS, PLAIN, SCONCE, SPRITES,
+    THEMES, build_block, floor_texture, light_map, shadow, theme_for, _h, _pool,
 )
+from .constants import (
+    WIDTH, HEIGHT, TILE_W, TILE_H, WALL_H, STUB_H, CAM_X, CAM_Y, FLOOR_TEX,
+    TORCH_RADIUS, TORCH_POWER, AMBIENT, FLICKER, LIGHT_LEVELS, SEEN_DIM, VIEW_RADIUS,
+    MAP_W, MAP_H, DIRS, T_WALL, T_DOOR, T_LOCKED, HERO_MAX_HP, MAX_POTIONS,
+    PHASE_DESCEND, PHASE_DEATH, DESCEND_TIME, DEATH_TIME,
+)
+from .entities import DYING_TIME
 
-HORIZON = HEIGHT // 2
+HW, HH = TILE_W // 2, TILE_H // 2
+TINT = (1.0, 0.86, 0.66)          # torchlight is warm
+MAX_LIGHT = 1.35
+DOOR_STEPS = 6
+SEED_BUCKETS = 4
 
+SPRITE_LIFT = {"bat": 7, "ghost": 3}
+HERO_SHADOW = 9
 
-def _mix(c0, c1, t):
-    t = max(0.0, min(1.0, t))
-    return tuple(int(a + (b - a) * t) for a, b in zip(c0, c1))
-
-
-def _scale(c, k):
-    return tuple(max(0, min(255, int(v * k))) for v in c)
-
-
-# ---------------------------------------------------------------------------
-# procedural textures
-# ---------------------------------------------------------------------------
-
-def _tex_brick(rng, base=(96, 82, 74), mortar=(52, 44, 40)):
-    img = Image.new("RGB", (TEX_SIZE, TEX_SIZE), base)
-    d = ImageDraw.Draw(img)
-    for row in range(4):
-        y = row * 4
-        d.line([(0, y), (TEX_SIZE - 1, y)], fill=mortar)
-        off = 0 if row % 2 == 0 else 4
-        for x in range(off, TEX_SIZE + 1, 8):
-            d.line([(x, y), (x, y + 3)], fill=mortar)
-    # Grime speckle.
-    for _ in range(26):
-        x, y = rng.randrange(TEX_SIZE), rng.randrange(TEX_SIZE)
-        img.putpixel((x, y), _scale(img.getpixel((x, y)),
-                                    rng.uniform(0.75, 1.2)))
-    return img
+HEART = ["01010", "11111", "11111", "01110", "00100"]
+VIAL = ["010", "010", "111", "111", "111"]
+KEY_ICON = ["0110", "1001", "0110", "0010", "0011", "0010"]
+STAIR_ICON = ["001", "011", "111"]
 
 
-def _tex_moss(rng):
-    img = _tex_brick(rng)
-    for _ in range(30):
-        x, y = rng.randrange(TEX_SIZE), rng.randrange(TEX_SIZE - 6) + 6
-        img.putpixel((x, y), _mix(img.getpixel((x, y)), (52, 96, 44),
-                                  rng.uniform(0.4, 0.9)))
-    return img
+def flicker_at(t):
+    return 1.0 + FLICKER * (math.sin(t * 13.0) + 0.6 * math.sin(t * 7.3 + 1.0) + 0.4 * math.sin(t * 23.1))
 
 
-def _tex_cracked(rng):
-    img = _tex_brick(rng)
-    d = ImageDraw.Draw(img)
-    x, y = rng.randrange(4, 12), 0
-    while y < TEX_SIZE - 1:
-        nx = max(1, min(TEX_SIZE - 2, x + rng.randint(-2, 2)))
-        d.line([(x, y), (nx, y + 2)], fill=(30, 24, 22))
-        x, y = nx, y + 2
-    return img
+def project(gx, gy, ox, oy):
+    return (gx - gy) * HW + ox, (gx + gy) * HH + oy
 
 
-def _tex_torch(rng):
-    """Brick with a sconce: drawn bright and excluded from full fog."""
-    img = _tex_brick(rng)
-    d = ImageDraw.Draw(img)
-    cx = TEX_SIZE // 2
-    d.line([(cx, 9), (cx, 12)], fill=(70, 48, 26))
-    d.point((cx, 8), fill=(255, 196, 60))
-    d.point((cx - 1, 7), fill=(255, 140, 30))
-    d.point((cx + 1, 7), fill=(255, 140, 30))
-    d.point((cx, 6), fill=(255, 230, 140))
-    return img
+def _affine(ox, oy, res):
+    """Screen -> grid-space texture coefficients for Image.AFFINE."""
+    a, b = 0.5 * res / HW, 0.5 * res / HH
+    c = -0.5 * res * (ox / HW + oy / HH)
+    d, e = -a, b
+    f = 0.5 * res * (ox / HW - oy / HH)
+    return (a, b, c + (a + b) * 0.5, d, e, f + (d + e) * 0.5)
 
 
-def _tex_door(locked):
-    img = Image.new("RGB", (TEX_SIZE, TEX_SIZE), (92, 62, 36))
-    d = ImageDraw.Draw(img)
-    for x in range(0, TEX_SIZE, 4):
-        d.line([(x, 0), (x, TEX_SIZE - 1)], fill=(64, 42, 24))
-    d.rectangle([0, 0, TEX_SIZE - 1, TEX_SIZE - 1], outline=(50, 34, 20))
-    if locked:
-        # Iron banding and a keyhole plate.
-        d.line([(0, 4), (TEX_SIZE - 1, 4)], fill=(120, 120, 130))
-        d.line([(0, 11), (TEX_SIZE - 1, 11)], fill=(120, 120, 130))
-        d.rectangle([6, 6, 9, 9], fill=(150, 150, 160))
-        d.point((7, 7), fill=(20, 20, 24))
-        d.point((8, 8), fill=(20, 20, 24))
-    else:
-        d.ellipse([11, 7, 13, 9], fill=(160, 140, 80))
-    return img
+def _level(light):
+    return max(0, min(LIGHT_LEVELS - 1, int(light / MAX_LIGHT * (LIGHT_LEVELS - 1) + 0.5)))
 
 
-TEX_BRICK, TEX_MOSS, TEX_CRACK, TEX_TORCH, TEX_DOOR, TEX_LOCK = range(6)
+def _lut(level):
+    gain = MAX_LIGHT * level / (LIGHT_LEVELS - 1)
+    lut = []
+    for c in TINT:
+        k = gain * c
+        lut.extend(min(255, int(v * k)) for v in range(256))
+    return lut
 
 
-# ---------------------------------------------------------------------------
-# sprites
-# ---------------------------------------------------------------------------
-
-def _sprite(pixels, palette):
-    """Tiny RGBA sprite from an ASCII grid ('.' = transparent)."""
-    h = len(pixels)
-    w = len(pixels[0])
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    for y, row in enumerate(pixels):
-        for x, ch in enumerate(row):
-            if ch != ".":
-                img.putpixel((x, y), palette[ch] + (255,))
-    return img
+LUTS = [_lut(i) for i in range(LIGHT_LEVELS)]
 
 
-SPRITES = {
-    "slime": _sprite([
-        "........",
-        "..gggg..",
-        ".gGGGGg.",
-        ".gGwGwg.",
-        "gGGGGGGg",
-        "gGGGGGGg",
-        ".gggggg.",
-        "........",
-    ], {"g": (40, 130, 50), "G": (70, 190, 80), "w": (240, 250, 240)}),
-    "bat": _sprite([
-        "w......w",
-        "ww.pp.ww",
-        ".wwPPww.",
-        "..PrrP..",
-        "..PPPP..",
-        "...PP...",
-        "........",
-        "........",
-    ], {"w": (90, 70, 110), "p": (140, 110, 160), "P": (110, 85, 130),
-        "r": (230, 60, 60)}),
-    "skeleton": _sprite([
-        "..www...",
-        "..wKw...",
-        "...w....",
-        ".wwwww..",
-        "..www...",
-        "..w.w...",
-        "..w.w...",
-        ".ww.ww..",
-    ], {"w": (225, 225, 210), "K": (30, 30, 30)}),
-    "gold": _sprite([
-        "........",
-        "........",
-        "........",
-        "...yy...",
-        "..yYYy..",
-        "..yYYy..",
-        "...yy...",
-        "........",
-    ], {"y": (180, 140, 20), "Y": (255, 220, 70)}),
-    "potion": _sprite([
-        "........",
-        "...ww...",
-        "...ww...",
-        "..rRRr..",
-        ".rRRRRr.",
-        ".rRRRRr.",
-        "..rrrr..",
-        "........",
-    ], {"w": (200, 210, 220), "r": (150, 30, 40), "R": (230, 60, 80)}),
-    "key": _sprite([
-        "........",
-        ".yy.....",
-        "y..y....",
-        ".yy.yyyy",
-        ".......y",
-        ".....y.y",
-        "........",
-        "........",
-    ], {"y": (255, 210, 60)}),
-}
+def _icon(draw, rows, x, y, colour):
+    for j, row in enumerate(rows):
+        for i, ch in enumerate(row):
+            if ch == "1":
+                draw.point((x + i, y + j), fill=colour)
 
 
-# ---------------------------------------------------------------------------
-# renderer
-# ---------------------------------------------------------------------------
+def _digits(draw, text, x, y, colour):
+    for ch in text:
+        for j, bits in enumerate(DIGITS[ch]):
+            for i in range(3):
+                if bits >> (2 - i) & 1:
+                    draw.point((x + i, y + j), fill=colour)
+        x += 4
+
+
+def _text(draw, text, y, colour, shadow_colour=(0, 0, 0)):
+    x = (WIDTH - _text_width(text)) // 2
+    _draw_text(draw, text, x + 1, y + 1, shadow_colour)
+    _draw_text(draw, text, x, y, colour)
+
+
+class _Blocks:
+    """Wall and door slabs for one theme, built on demand and shaded on demand."""
+
+    def __init__(self, depth):
+        self.theme = theme_for(depth)
+        self.name = self.theme["name"]
+        self._art = {}
+        self._shaded = {}
+
+    def art(self, key):
+        if key not in self._art:
+            height, left, right, bucket, door = key
+            self._art[key] = build_block(self.theme, height, left, right,
+                                         seed=bucket * 977 + 13, door=door)
+        return self._art[key]
+
+    def shaded(self, key, level):
+        hit = self._shaded.get((key, level))
+        if hit is None:
+            albedo, glow = self.art(key)
+            img = albedo.convert("RGB").point(LUTS[level])
+            img = ImageChops.add(img, glow)
+            hit = (img, albedo.getchannel("A"))
+            self._shaded[(key, level)] = hit
+        return hit
+
+
+class _Floor:
+    """Static, per generated floor: floor art, sconce light and wall choices."""
+
+    def __init__(self, fm, depth):
+        self.albedo, self.glow = floor_texture(fm, depth)
+        self.sconce = light_map(fm)
+        self.height = {}
+        self.faces = {}
+        for y in range(MAP_H):
+            for x in range(MAP_W):
+                if fm.tile(x, y) != T_WALL:
+                    continue
+                near = fm.tile(x - 1, y) != T_WALL or fm.tile(x, y - 1) != T_WALL
+                self.height[(x, y)] = STUB_H if near else WALL_H
+                self.faces[(x, y)] = (self._variant(fm, x, y, 0, 1, depth),
+                                      self._variant(fm, x, y, 1, 0, depth))
+
+    @staticmethod
+    def _variant(fm, x, y, dx, dy, depth):
+        if fm.tile(x + dx, y + dy) == T_WALL:
+            return PLAIN
+        if (x, y) in fm.torches:
+            return SCONCE
+        roll = _h(x, y, dx, depth)
+        if roll < 0.14:
+            return MOSS
+        if roll < 0.22:
+            return CRACK
+        if roll < 0.30:
+            return BANNER
+        return PLAIN
+
 
 class Renderer:
-    def __init__(self, seed=7):
-        import random
-        rng = random.Random(seed)   # textures are artwork: fixed per boot
-        base = {
-            TEX_BRICK: _tex_brick(rng),
-            TEX_MOSS: _tex_moss(rng),
-            TEX_CRACK: _tex_cracked(rng),
-            TEX_TORCH: _tex_torch(rng),
-            TEX_DOOR: _tex_door(False),
-            TEX_LOCK: _tex_door(True),
-        }
-        # Pre-shade every texture: [tex][side][band] -> RGB image.
-        self.shaded = {}
-        for tid, img in base.items():
-            for side in (0, 1):
-                for band in range(SHADE_BANDS):
-                    k = (1.0 - band / (SHADE_BANDS - 0.4))
-                    if side:
-                        k *= SIDE_DIM
-                    self.shaded[(tid, side, band)] = img.point(
-                        lambda v, k=k: int(v * k))
-        self._strip_cache = {}
-        self._sprite_cache = {}
-        self._bg_cache = {}
-        self.zbuf = [MAX_DEPTH] * WIDTH
-        self._vignette = self._build_vignette()
-        self._black = Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
-        self._red = Image.new("RGB", (WIDTH, HEIGHT), (120, 8, 8))
+    def __init__(self):
+        self._blocks = {}
+        self._floor = None
+        self._floor_key = None
+        self._fog = None
+        self._fog_key = None
+        self._tints = {}
+        self._shadows = {}
 
-    # -- static layers ---------------------------------------------------------
-    def _background(self, depth, light_q):
-        key = (depth, light_q)
-        bg = self._bg_cache.get(key)
-        if bg is not None:
-            return bg
-        k = 0.75 + 0.25 * (light_q / 3.0)
-        deep = max(0.45, 1.0 - (depth - 1) * 0.06)
-        img = Image.new("RGB", (WIDTH, HEIGHT))
-        d = ImageDraw.Draw(img)
-        for y in range(HORIZON):
-            t = y / HORIZON
-            d.line([(0, y), (WIDTH - 1, y)],
-                   fill=_scale(_mix(_scale(CEILING, 0.4), CEILING, t),
-                               k * deep))
-        for y in range(HORIZON, HEIGHT):
-            t = (y - HORIZON) / (HEIGHT - HORIZON)
-            d.line([(0, y), (WIDTH - 1, y)],
-                   fill=_scale(_mix(FLOOR_FAR, FLOOR_NEAR, t), k * deep))
-        if len(self._bg_cache) > 24:
-            self._bg_cache.clear()
-        self._bg_cache[key] = img
-        return img
+    # -- per-floor and per-frame setup -----------------------------------------
+    def _prepare(self, game):
+        key = (id(game.fm), game.runs)
+        if key != self._floor_key:
+            self._floor_key = key
+            self._floor = _Floor(game.fm, game.depth)
+            self._fog_key = None
+        idx = THEMES.index(theme_for(game.depth))
+        if idx not in self._blocks:
+            self._blocks[idx] = _Blocks(game.depth)
+        self.blocks = self._blocks[idx]
 
-    def _build_vignette(self):
-        img = Image.new("L", (WIDTH, HEIGHT), 0)
-        d = ImageDraw.Draw(img)
-        for i in range(6):
-            a = 110 - i * 18
-            d.rectangle([i, i, WIDTH - 1 - i, HEIGHT - 1 - i], outline=a)
-        return img
+    def _fog_mask(self, game):
+        """Visibility at LIGHT_RES: full where seen now, dim where remembered."""
+        key = (self._floor_key, len(game.seen), game._sight_key)
+        if key == self._fog_key:
+            return self._fog
+        mask = Image.new("L", (MAP_W * LIGHT_RES, MAP_H * LIGHT_RES))
+        d = ImageDraw.Draw(mask)
+        for cells, value in ((game.seen, int(255 * SEEN_DIM)), (game.visible, 255)):
+            for x, y in cells:
+                d.rectangle([x * LIGHT_RES, y * LIGHT_RES,
+                             (x + 1) * LIGHT_RES - 1, (y + 1) * LIGHT_RES - 1], fill=value)
+        self._fog = mask.filter(ImageFilter.BoxBlur(1))
+        self._fog_key = key
+        return self._fog
 
-    # -- walls ---------------------------------------------------------------
-    def _tex_for(self, fm, mx, my, tile):
-        if tile == T_DOOR:
-            return TEX_DOOR
-        if tile == T_LOCKED:
-            return TEX_LOCK
-        if (mx, my) in fm.torches:
-            return TEX_TORCH
-        # Deterministic variety without storing a texture map.
-        h = (mx * 928371 + my * 689287) & 0xFF
-        if h < 40:
-            return TEX_MOSS
-        if h < 72:
-            return TEX_CRACK
-        return TEX_BRICK
+    def _light(self, game, hx, hy, flicker):
+        """Grid-space light: sconces + the hero's torch + ambient, behind the fog."""
+        r = int(TORCH_RADIUS * LIGHT_RES)
+        level = round(flicker * 16) / 16
+        pool = _pool(r, r, tuple(min(255, int(255 * TORCH_POWER * level * c)) for c in (1.0, 0.8, 0.52)))
+        img = self._floor.sconce.copy()
+        x0, y0 = int(hx * LIGHT_RES) - r, int(hy * LIGHT_RES) - r
+        box = (x0, y0, x0 + pool.width, y0 + pool.height)
+        img.paste(ImageChops.add(img.crop(box), pool), box[:2])
+        img = ImageChops.add(img, Image.new("RGB", img.size, tuple(int(255 * AMBIENT * c) for c in TINT)))
+        img.putalpha(self._fog_mask(game))
+        lit = Image.new("RGB", img.size)
+        lit.paste(img, (0, 0), img)
+        return lit
 
-    def _cast(self, fm, px, py, ang):
-        """One DDA ray.
+    # -- frame -----------------------------------------------------------------
+    def render(self, game):
+        self._prepare(game)
+        hx, hy = game.hero.pos()
+        ox = CAM_X - (hx - hy) * HW
+        oy = CAM_Y - (hx + hy) * HH
+        flicker = flicker_at(game.time)
+        light = self._light(game, hx, hy, flicker)
+        self.light_px = light.load()
+        screen = self._ground(light, ox, oy)
+        self._paint(screen, game, ox, oy, flicker)
+        if game.hero.hurt > 0:
+            screen = Image.blend(screen, Image.new("RGB", screen.size, (160, 10, 10)),
+                                 min(0.5, game.hero.hurt * 1.5))
+        self._hud(screen, game)
+        return self._overlay(screen, game)
 
-        Returns (dist, tex_id, tex_x, side, door_open, behind) where
-        ``behind`` is the continuation hit past a partially open door --
-        so a lifting door shows the room beyond through the growing gap
-        instead of a void.
-        """
-        rdx = math.cos(ang)
-        rdy = math.sin(ang)
-        mx, my = int(px), int(py)
-        ddx = abs(1.0 / rdx) if rdx else 1e30
-        ddy = abs(1.0 / rdy) if rdy else 1e30
-        if rdx < 0:
-            stepx, sdx = -1, (px - mx) * ddx
-        else:
-            stepx, sdx = 1, (mx + 1.0 - px) * ddx
-        if rdy < 0:
-            stepy, sdy = -1, (py - my) * ddy
-        else:
-            stepy, sdy = 1, (my + 1.0 - py) * ddy
+    def _ground(self, light, ox, oy):
+        size = (WIDTH, HEIGHT)
+        albedo = self._floor.albedo.transform(size, Image.AFFINE, _affine(ox, oy, FLOOR_TEX), Image.NEAREST)
+        glow = self._floor.glow.transform(size, Image.AFFINE, _affine(ox, oy, FLOOR_TEX), Image.NEAREST)
+        lit = light.transform(size, Image.AFFINE, _affine(ox, oy, LIGHT_RES), Image.BILINEAR)
+        return ImageChops.add(ImageChops.multiply(albedo, lit), glow)
 
-        door_hit = None
-        for _ in range(64):
-            if sdx < sdy:
-                sdx += ddx
-                mx += stepx
-                side = 0
-            else:
-                sdy += ddy
-                my += stepy
-                side = 1
-            tile = fm.tile(mx, my)
-            if tile == T_WALL or (
-                    tile in (T_DOOR, T_LOCKED) and fm.blocks_ray(mx, my)):
-                if side == 0:
-                    dist = sdx - ddx
-                    wall_x = py + dist * rdy
-                else:
-                    dist = sdy - ddy
-                    wall_x = px + dist * rdx
-                wall_x -= math.floor(wall_x)
-                door = fm.doors.get((mx, my))
-                open_t = door.open_t if door is not None else 0.0
-                hit = (max(0.05, dist), self._tex_for(fm, mx, my, tile),
-                       min(TEX_SIZE - 1, int(wall_x * TEX_SIZE)), side,
-                       open_t)
-                if open_t > 0.0 and door_hit is None:
-                    door_hit = hit          # see through the gap: keep going
-                    continue
-                if door_hit is not None:
-                    return door_hit + (hit,)
-                return hit + (None,)
-        far = (MAX_DEPTH, TEX_BRICK, 0, 0, 0.0)
-        if door_hit is not None:
-            return door_hit + (far,)
-        return far + (None,)
+    def light_at(self, gx, gy):
+        px = int(gx * LIGHT_RES)
+        py = int(gy * LIGHT_RES)
+        if 0 <= px < MAP_W * LIGHT_RES and 0 <= py < MAP_H * LIGHT_RES:
+            r, g, b = self.light_px[px, py]
+            return (r + g + b) / 3 / 255.0
+        return 0.0
 
-    def _strip(self, tex_id, tex_x, height, side, band):
-        key = (tex_id, tex_x, height, side, band)
-        strip = self._strip_cache.get(key)
-        if strip is None:
-            col = self.shaded[(tex_id, side, band)].crop(
-                (tex_x, 0, tex_x + 1, TEX_SIZE))
-            strip = col.resize((1, height), Image.NEAREST)
-            if len(self._strip_cache) > 60000:
-                self._strip_cache.clear()
-            self._strip_cache[key] = strip
-        return strip
+    def _wall_light(self, fm, x, y):
+        best = self.light_at(x + 0.5, y + 0.5)
+        for dx, dy in DIRS:
+            if fm.tile(x + dx, y + dy) != T_WALL:
+                best = max(best, self.light_at(x + 0.5 + dx * 0.7, y + 0.5 + dy * 0.7))
+        return best
 
-    def _wall_strip(self, frame, col, dist, tex_id, tex_x, side, fog):
-        """Draw one full wall column (no door slide)."""
-        h = min(HEIGHT * 3, max(1, int(WALL_SCALE * HEIGHT / dist)))
-        band = min(SHADE_BANDS - 1, int(dist / fog * SHADE_BANDS))
-        if tex_id == TEX_TORCH:
-            band = min(band, SHADE_BANDS // 2)       # sconces glow in fog
-        if band >= SHADE_BANDS - 1:
-            return                                   # fully fogged
-        strip = self._strip(tex_id, tex_x, h, side, band)
-        frame.paste(strip, (col, HORIZON - h // 2))
-
-    # -- sprites --------------------------------------------------------------
-    def _sprite_scaled(self, name, size, band, flash):
-        key = (name, size, band, flash)
-        img = self._sprite_cache.get(key)
-        if img is None:
-            base = SPRITES[name]
-            if flash:
-                white = Image.new("RGBA", base.size, (255, 255, 255, 0))
-                white.putalpha(base.split()[3])
-                base = white
-            img = base.resize((size, size), Image.NEAREST)
-            if band and not flash:
-                k = 1.0 - band / (SHADE_BANDS - 0.4)
-                r, g, b, a = img.split()
-                img = Image.merge("RGBA", (
-                    r.point(lambda v: int(v * k)),
-                    g.point(lambda v: int(v * k)),
-                    b.point(lambda v: int(v * k)), a))
-            if len(self._sprite_cache) > 4000:
-                self._sprite_cache.clear()
-            self._sprite_cache[key] = img
-        return img
-
-    def _draw_sprites(self, frame, game, fog):
+    def _paint(self, screen, game, ox, oy, flicker):
+        """Walls and sprites, back to front."""
+        fm = game.fm
         hero = game.hero
+        hx, hy = hero.pos()
         items = []
-        for e in game.enemies:
-            bob = math.sin(e.anim * 6.0) * (2 if e.kind == "bat" else 0.5)
-            items.append((e.x, e.y, e.kind, e.flash > 0, bob,
-                          -8 if e.kind == "bat" else 0))
+        r = int(VIEW_RADIUS) + 1
+        for y in range(max(0, int(hy) - r), min(MAP_H, int(hy) + r + 1)):
+            for x in range(max(0, int(hx) - r), min(MAP_W, int(hx) + r + 1)):
+                if (x, y) not in game.seen:
+                    continue
+                tile = fm.tile(x, y)
+                if tile == T_WALL:
+                    items.append((x + y + 1, 0, self._wall, (x, y)))
+                elif tile in (T_DOOR, T_LOCKED):
+                    door = fm.doors.get((x, y))
+                    if door is None or door.open_t < 1.0:
+                        items.append((x + y + 1, 0, self._door, (x, y, tile, door)))
         for p in game.pickups:
-            items.append((p.x, p.y, p.kind, False, 0.0, 4))
+            if (p.x, p.y) in game.visible:
+                items.append((p.x + p.y + 1, 1, self._pickup, p))
+        for m in game.monsters:
+            gx, gy = m.pos()
+            if (m.x, m.y) in game.visible:
+                items.append((gx + gy, 1, self._monster, m))
+        items.append((hx + hy, 2, self._hero, hero))
+        items.sort(key=lambda it: (it[0], it[1]))
+        self.flame = FLAMES[int(game.time * 9) % len(FLAMES)]
+        for _, _, fn, data in items:
+            fn(screen, game, data, ox, oy, flicker)
 
-        cs = math.cos(hero.heading)
-        sn = math.sin(hero.heading)
-        plane = math.tan(FOV / 2.0)
-        ordered = sorted(
-            items, key=lambda it: -((it[0] - hero.x) ** 2 +
-                                    (it[1] - hero.y) ** 2))
-        for (sx, sy, name, flash, bob, lift) in ordered:
-            rx = sx - hero.x
-            ry = sy - hero.y
-            # Camera space: depth along view, lateral against the plane.
-            depth = rx * cs + ry * sn
-            lateral = -rx * sn + ry * cs
-            if depth <= 0.2 or depth > MAX_DEPTH:
-                continue
-            screen_x = int(WIDTH / 2 * (1 + lateral / (depth * plane)))
-            size = max(2, min(48, int(HEIGHT * 0.55 / depth)))
-            band = min(SHADE_BANDS - 1, int(depth / fog * SHADE_BANDS))
-            if band >= SHADE_BANDS - 1 and not flash:
-                continue
-            img = self._sprite_scaled(name, size, band, flash)
-            top = HORIZON - size // 2 + int(size * 0.25) + int(bob) + int(
-                lift * size / 16.0)
-            left = screen_x - size // 2
-            # Column-wise z-test against the wall buffer.
-            x0 = max(0, left)
-            x1 = min(WIDTH, left + size)
-            col = x0
-            while col < x1:
-                if self.zbuf[col] > depth:
-                    run = col
-                    while run < x1 and self.zbuf[run] > depth:
-                        run += 1
-                    slice_ = img.crop((col - left, 0, run - left, size))
-                    frame.paste(slice_, (col, top), slice_)
-                    col = run
-                else:
-                    col += 1
+    # -- walls -------------------------------------------------------------------
+    def _blit(self, screen, img, alpha, px, py, height):
+        screen.paste(img, (int(round(px)) - HW, int(round(py)) - height), alpha)
 
-    # -- HUD -------------------------------------------------------------------
-    def _draw_hud(self, frame, game):
-        d = ImageDraw.Draw(frame)
+    def _wall(self, screen, game, cell, ox, oy, flicker):
+        x, y = cell
+        height = self._floor.height[cell]
+        left, right = self._floor.faces[cell]
+        key = (height, left, right, (x * 7 + y * 13) % SEED_BUCKETS, None)
+        level = _level(self._wall_light(game.fm, x, y))
+        img, alpha = self.blocks.shaded(key, level)
+        px, py = project(x, y, ox, oy)
+        self._blit(screen, img, alpha, px, py, height)
+        if SCONCE in (left, right) and height > 8:
+            self._torch_flame(screen, x, y, left, right, px, py, height)
+
+    def _torch_flame(self, screen, x, y, left, right, px, py, height):
+        for face, variant in (("left", left), ("right", right)):
+            if variant != SCONCE:
+                continue
+            fx = 2 if face == "left" else HW + 2
+            fy = TILE_H + 1 if face == "left" else TILE_H + 1 + 2
+            img = self.flame.img
+            screen.paste(img, (int(round(px)) - HW + fx, int(round(py)) - height + fy), self.flame.alpha)
+
+    def _door(self, screen, game, data, ox, oy, flicker):
+        x, y, tile, door = data
+        open_t = 0.0 if door is None else door.open_t
+        step = min(DOOR_STEPS - 1, int(open_t * DOOR_STEPS))
+        height = max(2, int((WALL_H - 2) * (1 - step / DOOR_STEPS)))
+        key = (height, PLAIN, PLAIN, 0, tile)
+        level = _level(self._wall_light(game.fm, x, y))
+        img, alpha = self.blocks.shaded(key, level)
+        px, py = project(x, y, ox, oy)
+        self._blit(screen, img, alpha, px, py, height)
+
+    # -- sprites -----------------------------------------------------------------
+    def _tint(self, sprite, level):
+        key = (id(sprite), level)
+        hit = self._tints.get(key)
+        if hit is None:
+            img = sprite.img.convert("RGB").point(LUTS[level])
+            hit = ImageChops.add(img, sprite.glow)
+            self._tints[key] = hit
+        return hit
+
+    def _shadow(self, screen, px, py, width):
+        if width not in self._shadows:
+            self._shadows[width] = shadow(width)
+        mask = self._shadows[width]
+        dark = Image.new("RGB", mask.size)
+        screen.paste(Image.blend(screen.crop((int(px) - mask.width // 2, int(py) - 2,
+                                              int(px) - mask.width // 2 + mask.width, int(py) + 1)),
+                                 dark, 0.55),
+                     (int(px) - mask.width // 2, int(py) - 2), mask)
+
+    def _draw_sprite(self, screen, sprite, px, py, lift, level, alpha_scale=1.0, scale=1.0):
+        img = self._tint(sprite, level)
+        alpha = sprite.alpha
+        w, h = sprite.w, sprite.h
+        if scale != 1.0:
+            w, h = max(1, int(w * scale)), max(1, int(h * scale))
+            img = img.resize((w, h), Image.NEAREST)
+            alpha = alpha.resize((w, h), Image.NEAREST)
+        if alpha_scale < 1.0:
+            alpha = alpha.point(lambda a: int(a * alpha_scale))
+        screen.paste(img, (int(round(px)) - w // 2, int(round(py)) - h - lift), alpha)
+        return w, h
+
+    def _pickup(self, screen, game, p, ox, oy, flicker):
+        sprite = SPRITES[p.kind][0]
+        px, py = project(p.x + 0.5, p.y + 0.5, ox, oy)
+        bob = int(1.5 + 1.5 * math.sin(game.time * 3 + p.x * 2 + p.y))
+        level = _level(self.light_at(p.x + 0.5, p.y + 0.5) + 0.12)
+        self._shadow(screen, px, py + HH - 1, sprite.w)
+        self._draw_sprite(screen, sprite, px, py + HH - 1, bob if p.kind == "key" else 0, level)
+
+    def _monster(self, screen, game, m, ox, oy, flicker):
+        gx, gy = m.pos()
+        if m.lunge:
+            hx, hy = game.hero.pos()
+            gx += (hx - gx) * 0.3 * m.lunge
+            gy += (hy - gy) * 0.3 * m.lunge
+        frames = SPRITES[m.kind]
+        sprite = frames[int(m.anim * (9 if m.kind == "bat" else 4)) % len(frames)]
+        if m.kind != "slime" and m.x < game.hero.x:
+            sprite = sprite.mirror()
+        px, py = project(gx, gy, ox, oy)
+        py += HH - 1
+        lift = SPRITE_LIFT.get(m.kind, 0)
+        if m.kind == "bat":
+            lift += int(2 * math.sin(m.anim * 7))
+        elif m.kind == "ghost":
+            lift += int(2 * math.sin(m.anim * 2.5))
+        alpha, scale = (0.72 if m.kind == "ghost" else 1.0), 1.0
+        if m.dying is not None:
+            k = min(1.0, m.dying / DYING_TIME)
+            alpha *= 1.0 - k
+            scale = 1.0 - 0.5 * k
+            lift += int(4 * k)
+        else:
+            self._shadow(screen, px, py, sprite.w - 2)
+        level = _level(self.light_at(gx, gy) + 0.1)
+        w, h = self._draw_sprite(screen, sprite, px, py, lift, level, alpha, scale)
+        if m.flash > 0 or m.lunge > 0.15:
+            colour = (255, 255, 255) if m.flash > 0 else (255, 70, 40)
+            k = 0.75 if m.flash > 0 else 0.3 * m.lunge
+            box = (int(round(px)) - w // 2, int(round(py)) - h - lift)
+            region = screen.crop((box[0], box[1], box[0] + w, box[1] + h))
+            flat = Image.new("RGB", region.size, colour)
+            mask = sprite.solid if scale == 1.0 else sprite.solid.resize((w, h), Image.NEAREST)
+            screen.paste(Image.blend(region, flat, k), box, mask)
+
+    def _hero(self, screen, game, hero, ox, oy, flicker):
+        gx, gy = hero.pos()
+        px, py = project(gx, gy, ox, oy)
+        py += HH - 1
+        back = hero.facing in (2, 3)
+        frames = HERO["back" if back else "front"]
+        phase = int(hero.walked * 4) % 4 if hero.kind == "step" else 0
+        sprite = frames[(0, 1, 0, 2)[phase]]
+        if hero.facing in (1, 3):
+            sprite = sprite.mirror()
+        level = _level(max(0.55, self.light_at(gx, gy)))
+        self._shadow(screen, px, py, HERO_SHADOW)
+        if hero.kind == "attack":
+            self._swing(screen, hero, px, py)
+        w, h = self._draw_sprite(screen, sprite, px, py, 0, level)
+        if sprite.anchor is not None:
+            ax, ay = sprite.anchor
+            fx = int(round(px)) - w // 2 + ax - 1
+            fy = int(round(py)) - h + ay - 3
+            screen.paste(self.flame.img, (fx, fy), self.flame.alpha)
+        if hero.kind == "drink":
+            vial = SPRITES["potion"][0]
+            self._draw_sprite(screen, vial, px, py, h - 2 + int(2 * math.sin(hero.progress * math.pi)), level)
+
+    def _swing(self, screen, hero, px, py):
+        """A bright arc swept through the faced cell, at chest height."""
+        p = hero.progress
+        if p < 0.15 or p > 0.8:
+            return
+        k = (p - 0.15) / 0.65
+        base = math.atan2(*reversed(DIRS[hero.facing]))
+        d = ImageDraw.Draw(screen)
+        for i, (back, colour) in enumerate(((0.0, (255, 255, 230)), (0.16, (210, 220, 255)), (0.32, (120, 140, 200)))):
+            a = base + (k - back - 0.5) * 2.1
+            if not 0.0 <= k - back <= 1.0:
+                continue
+            pts = []
+            for rad in (0.35, 0.95):
+                gx, gy = math.cos(a) * rad, math.sin(a) * rad
+                pts.append(((gx - gy) * HW + px, (gx + gy) * HH + py - 7))
+            d.line(pts, fill=colour, width=1 if i else 2)
+
+    # -- HUD and overlays ----------------------------------------------------------
+    def _hud(self, screen, game):
         hero = game.hero
-        # Hearts: HERO_MAX_HP hp over 3 hearts, 2 hp each.
+        d = ImageDraw.Draw(screen)
+        d.rectangle([0, 0, WIDTH - 1, 7], fill=(8, 8, 12))
         for i in range(HERO_MAX_HP // 2):
-            x = 2 + i * 6
-            full = hero.hp >= (i + 1) * 2
-            half = hero.hp == i * 2 + 1
-            color = (220, 40, 50) if (full or half) else (60, 24, 26)
-            d.point((x, 2), fill=color)
-            d.point((x + 2, 2), fill=color)
-            d.line([(x - 1, 3), (x + 3, 3)], fill=color)
-            d.line([(x, 4), (x + 2, 4)], fill=color)
-            d.point((x + 1, 5), fill=color)
-            if half:
-                dark = (60, 24, 26)
-                d.point((x + 2, 2), fill=dark)
-                d.line([(x + 2, 3), (x + 3, 3)], fill=dark)
-                d.point((x + 2, 4), fill=dark)
-        # Potions: small red dots under the hearts.
-        for i in range(hero.potions):
-            d.point((2 + i * 3, 8), fill=(230, 60, 80))
-        # Floor number, top right; key icon when held.
-        label = "F%d" % game.depth
-        _draw_text(d, label, WIDTH - _text_width(label) - 1, 1, (150, 150, 160))
+            hp = hero.hp - i * 2
+            x = 1 + i * 6
+            _icon(d, HEART, x, 1, (230, 30, 40) if hp >= 2 else (62, 18, 22))
+            if hp == 1:
+                _icon(d, [r[:3] for r in HEART], x, 1, (230, 30, 40))
+        for i in range(MAX_POTIONS):
+            _icon(d, VIAL, 20 + i * 4, 1, (240, 80, 130) if i < hero.potions else (48, 28, 38))
         if hero.has_key:
-            img = SPRITES["key"]
-            frame.paste(img, (WIDTH - 22, 0), img)
-        # Gold toast after a change.
-        if game.gold_toast > 0:
-            g = "G%d" % hero.gold
-            _draw_text(d, g, 2, HEIGHT - 8, (255, 210, 60))
+            _icon(d, KEY_ICON, 29, 1, (255, 210, 70))
+        label = str(game.depth)
+        x = WIDTH - 4 * len(label) - 5
+        _icon(d, STAIR_ICON, x, 3, (150, 160, 190))
+        _digits(d, label, x + 4, 1, (220, 225, 240))
+        if game.toast is not None:
+            text, colour, left = game.toast
+            k = min(1.0, left / 0.4)
+            _text(d, text, 10, tuple(int(c * k) for c in colour))
 
-    # -- overlays ---------------------------------------------------------------
-    def _overlays(self, frame, game):
-        hero = game.hero
-        d = ImageDraw.Draw(frame)
-        if hero.swing > 0:
-            # A quick slash arc, bottom centre.
-            t = 1.0 - hero.swing / 0.22
-            x0 = 20 + int(24 * t)
-            d.arc([x0 - 14, 40, x0 + 14, 68], 200, 340, fill=(235, 235, 245))
-            d.arc([x0 - 13, 41, x0 + 13, 67], 210, 330, fill=(150, 150, 170))
-        if hero.hurt_flash > 0:
-            alpha = self._vignette.point(
-                lambda v: int(v * min(1.0, hero.hurt_flash * 3)))
-            frame.paste(self._red, (0, 0), alpha)
-
+    def _overlay(self, screen, game):
         if game.phase == PHASE_DESCEND:
             t = game.phase_t / DESCEND_TIME
-            fade = math.sin(math.pi * min(1.0, t))
-            mask = Image.new("L", (WIDTH, HEIGHT), int(220 * fade))
-            frame.paste(self._black, (0, 0), mask)
-            if 0.25 < t < 0.85:
-                label = "FLOOR %d" % (game.depth + 1)
-                _draw_text(ImageDraw.Draw(frame), label,
-                           (WIDTH - _text_width(label)) // 2, 28,
-                           (200, 200, 210))
+            dark = min(1.0, t / 0.3) if t < 0.5 else min(1.0, (1.0 - t) / 0.3)
+            screen = Image.blend(screen, Image.new("RGB", screen.size), dark)
+            if 0.3 < t < 0.85:
+                d = ImageDraw.Draw(screen)
+                k = min(1.0, (t - 0.3) / 0.1, (0.85 - t) / 0.1)
+                _text(d, "FLOOR %d" % game.depth if t >= 0.5 else "DOWN", 22,
+                      tuple(int(c * k) for c in (230, 220, 200)))
+                if t >= 0.5:
+                    _text(d, self.blocks.name.upper(), 34, tuple(int(c * k) for c in (210, 130, 60)))
         elif game.phase == PHASE_DEATH:
-            t = min(1.0, game.phase_t / (DEATH_TIME * 0.4))
-            mask = Image.new("L", (WIDTH, HEIGHT), int(200 * t))
-            frame.paste(self._red, (0, 0), mask)
-            if t >= 1.0:
-                d = ImageDraw.Draw(frame)
-                _draw_text(d, "RIP", 26, 20, (240, 230, 230))
-                s = "FLOOR %d" % game.depth
-                _draw_text(d, s, (WIDTH - _text_width(s)) // 2, 30,
-                           (200, 170, 170))
-                g = "G%d" % game.hero.gold
-                _draw_text(d, g, (WIDTH - _text_width(g)) // 2, 40,
-                           (255, 210, 60))
-
-    # -- frame ------------------------------------------------------------------
-    def render(self, game, now):
-        fm = game.floor
-        hero = game.hero
-        flicker = (1.0
-                   + math.sin(now * FLICKER_HZ) * FLICKER_DEPTH * 0.6
-                   + math.sin(now * FLICKER_HZ * 2.7 + 1.7)
-                   * FLICKER_DEPTH * 0.4)
-        fog = max(FOG_MIN, FOG_BASE - (game.depth - 1) * FOG_STEP) * flicker
-        light_q = max(0, min(3, int((flicker - 0.86) * 12)))
-
-        frame = self._background(game.depth, light_q).copy()
-
-        cos_fix = [0.0] * WIDTH
-        for col in range(WIDTH):
-            off = math.atan((2.0 * col / WIDTH - 1.0) * math.tan(FOV / 2.0))
-            ang = hero.heading + off
-            dist, tex_id, tex_x, side, open_t, behind = self._cast(
-                fm, hero.x, hero.y, ang)
-            # Correct fisheye with the angle offset from centre.
-            fix = math.cos(off)
-            dist = max(0.05, dist * fix)
-            self.zbuf[col] = dist
-
-            # Scene beyond a lifting door first, then the door flap on top.
-            if behind is not None:
-                bdist = max(0.05, behind[0] * fix)
-                self._wall_strip(frame, col, bdist, behind[1], behind[2],
-                                 behind[3], fog)
-                if open_t >= 1.0:
-                    self.zbuf[col] = bdist
-                    continue
-                h = min(HEIGHT * 3, max(1, int(WALL_SCALE * HEIGHT / dist)))
-                band = min(SHADE_BANDS - 1, int(dist / fog * SHADE_BANDS))
-                vis = int(h * (1.0 - open_t))
-                if vis > 0 and band < SHADE_BANDS - 1:
-                    # The door lifts: its BOTTOM edge stays visible at the
-                    # top of the doorway.
-                    strip = self._strip(tex_id, tex_x, h, side, band).crop(
-                        (0, h - vis, 1, h))
-                    frame.paste(strip, (col, HORIZON - h // 2))
-                if open_t > 0.5:
-                    self.zbuf[col] = bdist   # sprites show through the gap
-                continue
-
-            self._wall_strip(frame, col, dist, tex_id, tex_x, side, fog)
-
-        self._draw_sprites(frame, game, fog)
-        self._draw_hud(frame, game)
-        self._overlays(frame, game)
-        return frame
+            t = game.phase_t / DEATH_TIME
+            screen = Image.blend(screen, Image.new("RGB", screen.size, (70, 0, 0)), min(0.85, t * 3))
+            d = ImageDraw.Draw(screen)
+            if t > 0.2:
+                _text(d, "YOU DIED", 18, (235, 45, 45))
+            if t > 0.4:
+                _text(d, "FLOOR %d" % game.depth, 32, (215, 195, 175))
+            if t > 0.55:
+                _text(d, "%d GOLD" % game.hero.gold, 44, (255, 210, 60))
+            if t > 0.85:
+                screen = Image.blend(screen, Image.new("RGB", screen.size), (t - 0.85) / 0.15)
+        return screen

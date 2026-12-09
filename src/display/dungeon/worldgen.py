@@ -11,7 +11,7 @@ from collections import deque
 
 from .constants import (
     MAP_W, MAP_H, T_WALL, T_FLOOR, T_DOOR, T_LOCKED, T_STAIRS,
-    ENEMY_BASE, ENEMY_PER_FLOOR, ENEMY_CAP,
+    ENEMY_BASE, ENEMY_PER_FLOOR, ENEMY_CAP, DOOR_SPEED,
 )
 
 
@@ -29,7 +29,7 @@ class Door:
 
     def update(self, dt):
         if self.opening and self.open_t < 1.0:
-            self.open_t = min(1.0, self.open_t + dt * 1.8)
+            self.open_t = min(1.0, self.open_t + dt * DOOR_SPEED)
 
 
 class FloorMap:
@@ -251,6 +251,8 @@ def _populate(fm, depth, rng, stairs_room, key_room, no_lock):
         kinds.append("bat")
     if depth >= 3:
         kinds.append("skeleton")
+    if depth >= 5:
+        kinds.append("ghost")
     count = min(ENEMY_CAP, int(ENEMY_BASE + (depth - 1) * ENEMY_PER_FLOOR))
 
     start_tile = (int(fm.start[0]), int(fm.start[1]))
