@@ -13,11 +13,52 @@ import json
 import logging
 import os
 import random
-from datetime import date
+from datetime import date, timedelta
 
 logger = logging.getLogger(__name__)
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "..", "config", "config.json")
+
+
+def easter(year):
+    """Western Easter Sunday (anonymous Gregorian algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = divmod(b, 4)
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    m = (32 + 2 * e + 2 * i - h - k) % 7
+    n = (a + 11 * h + 22 * m) // 451
+    month, day = divmod(h + m - 7 * n + 114, 31)
+    return date(year, month, day + 1)
+
+
+def thanksgiving(year):
+    """US Thanksgiving: the fourth Thursday of November."""
+    first = date(year, 11, 1)
+    return first + timedelta(days=(3 - first.weekday()) % 7 + 21)
+
+
+def _valentines_window(year):
+    return date(year, 2, 1), date(year, 2, 14)
+
+
+def _st_patricks_window(year):
+    return date(year, 3, 1), date(year, 3, 17)
+
+
+def _easter_window(year):
+    # Two weeks of eggs, starting no earlier than the day after St. Patrick's.
+    sunday = easter(year)
+    return max(sunday - timedelta(days=13), date(year, 3, 18)), sunday
+
+
+def _july_4th_window(year):
+    return date(year, 6, 28), date(year, 7, 5)
+
+
+def _thanksgiving_window(year):
+    return date(year, 11, 1), thanksgiving(year)
 
 
 def _new_year_window(year):
@@ -34,11 +75,16 @@ def _halloween_window(year):
 
 # name -> (window(year) -> (first day, last day), scene module paths)
 HOLIDAYS = {
+    "valentines": (_valentines_window, ["src.display.holidays.cupid"]),
+    "st_patricks": (_st_patricks_window, ["src.display.holidays.pot_of_gold"]),
+    "easter": (_easter_window, ["src.display.holidays.egg_hunt"]),
+    "july_4th": (_july_4th_window, ["src.display.holidays.flag_wave"]),
     "halloween": (_halloween_window, [
         "src.display.pumpkin",
         "src.display.skeleton",
         "src.display.big_eye",
     ]),
+    "thanksgiving": (_thanksgiving_window, ["src.display.holidays.turkey"]),
     "christmas": (_christmas_window, [
         "src.display.holidays.santa_sleigh",
         "src.display.holidays.snowman",
