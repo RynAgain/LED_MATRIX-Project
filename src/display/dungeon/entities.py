@@ -1,97 +1,147 @@
-"""Enemies and pickups. Pure state, no rendering."""
+"""Monsters and pickups on the grid. Pure state, no rendering."""
 
-import math
+from collections import deque
 
-from .constants import ENEMY_STATS, TOUCH_RANGE, HURT_IFRAMES
+from .constants import DIRS, ENEMY_STATS
+
+RECOVER_TIME = 0.6
+DYING_TIME = 0.35
 
 
-def _can_walk(fm, x, y):
-    return not fm.is_solid(int(x), int(y))
-
-
-def _try_move(fm, ex, ey, nx, ny):
-    """Axis-separated move so entities slide along walls."""
-    if _can_walk(fm, nx, ey):
-        ex = nx
-    if _can_walk(fm, ex, ny):
-        ey = ny
-    return ex, ey
+def ease(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
 
 
 class Pickup:
-    """Something lying on the floor: gold, potion, or the key."""
+    """Something lying on a cell: gold, potion, or the key."""
 
     def __init__(self, kind, x, y):
         self.kind = kind
-        self.x = x
-        self.y = y
-        self.taken = False
+        self.x = int(x)
+        self.y = int(y)
 
 
-class Enemy:
-    """One monster. Behaviour differs by kind but shares the chassis."""
+class Monster:
+    """One monster. Moves cell to cell; telegraphs every attack with a windup."""
 
     def __init__(self, kind, x, y):
         self.kind = kind
-        hp, speed, damage, aggro, gold_chance = ENEMY_STATS[kind]
-        self.x = x
-        self.y = y
+        hp, step, damage, aggro, windup, gold = ENEMY_STATS[kind]
+        self.x, self.y = int(x), int(y)
         self.hp = hp
-        self.speed = speed
+        self.step_time = step
         self.damage = damage
         self.aggro = aggro
-        self.gold_chance = gold_chance
-        self.dead = False
-        self.flash = 0.0          # white hit-flash timer
-        self.anim = 0.0           # animation clock
-        self.wander_t = 0.0
-        self.wander_dir = 0.0
+        self.windup_time = windup
+        self.gold_chance = gold
+        self.move = None          # (from x, from y, elapsed)
+        self.windup = None        # seconds into the windup
+        self.cooldown = 0.0
+        self.flash = 0.0
+        self.dying = None         # seconds into the death puff
+        self.anim = 0.0
+        self.awake = False
+
+    @property
+    def alive(self):
+        return self.hp > 0
+
+    @property
+    def gone(self):
+        return self.dying is not None and self.dying >= DYING_TIME
+
+    def pos(self):
+        """Float position of the sprite's centre."""
+        if self.move is None:
+            return self.x + 0.5, self.y + 0.5
+        fx, fy, t = self.move
+        k = ease(t / self.step_time)
+        return fx + (self.x - fx) * k + 0.5, fy + (self.y - fy) * k + 0.5
+
+    @property
+    def lunge(self):
+        """0..1 how far the monster leans in on a windup."""
+        if self.windup is None:
+            return 0.0
+        return min(1.0, self.windup / self.windup_time) ** 2
 
     def hit(self, damage):
         self.hp -= damage
-        self.flash = 0.18
+        self.flash = 0.2
+        self.awake = True
         if self.hp <= 0:
-            self.dead = True
+            self.dying = 0.0
+            self.windup = None
+
+    def occupies(self, cell):
+        return (self.x, self.y) == cell or (self.move is not None and (self.move[0], self.move[1]) == cell)
 
     def update(self, game, dt, rng):
-        if self.dead:
-            return
         self.anim += dt
         self.flash = max(0.0, self.flash - dt)
+        if self.dying is not None:
+            self.dying += dt
+            return
+        if self.move is not None:
+            fx, fy, t = self.move
+            t += dt
+            self.move = None if t >= self.step_time else (fx, fy, t)
+            return
         hero = game.hero
-        dx = hero.x - self.x
-        dy = hero.y - self.y
-        dist = math.hypot(dx, dy)
-
-        if dist < self.aggro and game.line_of_sight(self.x, self.y,
-                                                    hero.x, hero.y):
-            ang = math.atan2(dy, dx)
-            if self.kind == "bat":
-                # Bats weave: a sine wobble perpendicular to the approach.
-                ang += math.sin(self.anim * 5.0) * 0.9
-            step = self.speed * dt
-            nx = self.x + math.cos(ang) * step
-            ny = self.y + math.sin(ang) * step
-            self.x, self.y = _try_move(game.floor, self.x, self.y, nx, ny)
+        adjacent = abs(hero.x - self.x) + abs(hero.y - self.y) == 1 and not hero.in_transit()
+        if self.windup is not None:
+            self.windup += dt
+            if self.windup >= self.windup_time:
+                self.windup = None
+                self.cooldown = RECOVER_TIME
+                if adjacent and game.hero.hp > 0:
+                    game.hurt_hero(self.damage)
+            return
+        if self.cooldown > 0:
+            self.cooldown -= dt
+            return
+        dist = abs(hero.x - self.x) + abs(hero.y - self.y)
+        if not self.awake and dist <= self.aggro and game.line_of_sight(self.x, self.y, hero.x, hero.y):
+            self.awake = True
+        if adjacent:
+            self.windup = 0.0
+            return
+        if self.awake and dist <= self.aggro * 2:
+            step = self._toward(game, (hero.x, hero.y))
+            if step and self.kind == "bat" and rng.random() < 0.25:
+                step = self._random_step(game, rng)
         else:
-            # Idle wander: pick a heading now and then, drift along it.
-            self.wander_t -= dt
-            if self.wander_t <= 0.0:
-                self.wander_t = rng.uniform(1.0, 3.0)
-                self.wander_dir = rng.uniform(0, math.tau)
-                if rng.random() < 0.4:
-                    self.wander_dir = None    # sometimes just stand still
-            if self.wander_dir is not None:
-                step = self.speed * 0.4 * dt
-                nx = self.x + math.cos(self.wander_dir) * step
-                ny = self.y + math.sin(self.wander_dir) * step
-                moved = _try_move(game.floor, self.x, self.y, nx, ny)
-                if moved == (self.x, self.y):
-                    self.wander_t = 0.0       # bumped a wall: rethink
-                self.x, self.y = moved
+            step = self._random_step(game, rng) if rng.random() < 0.02 else None
+            self.cooldown = rng.uniform(0.2, 0.6) if step is None else 0.0
+        if step:
+            self.move = (self.x, self.y, 0.0)
+            self.x, self.y = step
 
-        # Touch damage.
-        if dist < TOUCH_RANGE and hero.iframes <= 0.0:
-            hero.hp -= self.damage
-            hero.iframes = HURT_IFRAMES
-            hero.hurt_flash = 0.35
+    def _free(self, game, cell):
+        return game.walkable(cell) and not game.occupied(cell, ignore=self)
+
+    def _random_step(self, game, rng):
+        options = [(self.x + dx, self.y + dy) for dx, dy in DIRS]
+        options = [c for c in options if self._free(game, c)]
+        return rng.choice(options) if options else None
+
+    def _toward(self, game, goal):
+        """First step of a shortest walk to a cell next to `goal`."""
+        start = (self.x, self.y)
+        seen = {start: None}
+        q = deque([start])
+        while q:
+            cur = q.popleft()
+            if abs(cur[0] - goal[0]) + abs(cur[1] - goal[1]) == 1:
+                while seen[cur] is not None and seen[cur] != start:
+                    cur = seen[cur]
+                return cur if cur != start else None
+            if len(seen) > 400:
+                break
+            for dx, dy in DIRS:
+                nxt = (cur[0] + dx, cur[1] + dy)
+                if nxt not in seen and self._free(game, nxt):
+                    seen[nxt] = cur
+                    q.append(nxt)
+        return None

@@ -1,17 +1,22 @@
-"""First-person dungeon crawl that plays itself.
+"""Isometric dungeon crawl that plays itself.
 
-A hero explores procedurally generated floors: textured raycast walls
-with torch flicker and depth fog, monsters with distinct behaviours,
-loot, keys and locked stair rooms, descent transitions, and death
-followed by a fresh run. All game state lives in ``game.DungeonGame``
-(pure, seedable); all pixels in ``render.Renderer``.
+A torch-carrying knight explores procedurally generated floors seen from
+above at an angle: stone blocks with moss, cracks, banners and burning
+sconces, flagstone floors, plank doors and a locked stair room, monsters
+that telegraph every blow, loot, a new theme every three floors, and a
+fresh run after death. Walls on the near side of a room are cut down so
+they never hide it, and the hero only sees as far as the torch reaches --
+rooms already walked stay dimly remembered.
+
+Game state lives in ``game.DungeonGame`` (pure, seedable), art in
+``art`` and every pixel in ``render.Renderer``.
 """
 
-import time
 import logging
+import time
 
-from src.display._shared import should_stop
-from .constants import WIDTH, HEIGHT, FRAME_INTERVAL
+from src.display._shared import interruptible_sleep, should_stop
+from .constants import WIDTH, HEIGHT, DT, FRAME_INTERVAL
 from .game import DungeonGame
 from .render import Renderer
 
@@ -19,28 +24,29 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["run", "DungeonGame", "Renderer", "WIDTH", "HEIGHT"]
 
+MAX_CATCH_UP = 3
+
 
 def run(matrix, duration=60):
-    """Run the dungeon crawl demo."""
-    start = time.time()
-    game = DungeonGame()
-    renderer = Renderer()
-    last = start
-
+    """Run the dungeon crawl for duration seconds."""
     try:
-        while time.time() - start < duration:
-            if should_stop():
+        game = DungeonGame()
+        renderer = Renderer()
+        start = time.monotonic()
+        clock = start
+        while time.monotonic() - start < duration and not should_stop():
+            now = time.monotonic()
+            steps = 0
+            while clock + DT <= now and steps < MAX_CATCH_UP:
+                game.update(DT)
+                clock += DT
+                steps += 1
+            if clock + DT <= now:
+                clock = now
+            matrix.SetImage(renderer.render(game))
+            rest = FRAME_INTERVAL - (time.monotonic() - now)
+            if rest > 0 and not interruptible_sleep(rest):
                 break
-            frame_start = time.time()
-            dt = min(0.1, max(0.001, frame_start - last))
-            last = frame_start
-
-            game.update(dt)
-            matrix.SetImage(renderer.render(game, frame_start))
-
-            sleep_time = FRAME_INTERVAL - (time.time() - frame_start)
-            if sleep_time > 0:
-                time.sleep(sleep_time)
     except Exception:
         logger.error("Error in dungeon demo", exc_info=True)
     finally:
