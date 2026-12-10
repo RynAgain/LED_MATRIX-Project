@@ -1,358 +1,411 @@
-"""Death Ball input, match rules, collision, and demo regressions."""
+"""Death Ball: court, mana rules, bubbles, scoring, bots, rendering and run loops."""
 
 import math
-import random
 from unittest.mock import create_autospec
 
 import pytest
 
 from src.display import death_ball as db
+from src.display.death_ball import world as W
+from src.display.death_ball.arena import GOAL_WIDTH, GOAL_X, LEFT, RIGHT, Arena
+from src.display.death_ball.bot import Bot
+from src.display.death_ball.events import Event
+from src.display.death_ball.inputs import Input, InputState
+from src.display.death_ball.render import POSES, Renderer
+from src.display.death_ball.wizard import BLAST_COST, FLAP_COST, MAX_MANA, Wizard
 from src.input.controller import Button, Controller, EventType, InputEvent
 from src.simulator.matrix import RGBMatrix
 
-
-@pytest.fixture(autouse=True)
-def isolated_random():
-    state = random.getstate()
-    random.seed(7)
-    yield
-    random.setstate(state)
+IDLE = (Input(), Input())
 
 
-@pytest.mark.parametrize("wall", [db.DEFENSE_WALL_LEFT_X, db.DEFENSE_WALL_RIGHT_X])
-@pytest.mark.parametrize("side", [-1, 1])
-@pytest.mark.parametrize("speed_mult", [1, 2])
-def test_ball_bounces_on_both_faces_without_tunneling(wall, side, speed_mult):
-    ball = db.Ball()
-    ball.x, ball.y = wall + side * 3, 30
-    ball.speed_mult = speed_mult
-    ball.vx = -side * 5 * speed_mult
-    ball.update_physics()
-    assert (ball.x - wall) * side >= 1.5
-    assert ball.vx * side > 0
+def _playing_world():
+    world = W.World()
+    world.phase = W.PLAYING
+    return world
 
 
-@pytest.mark.parametrize("y", [10, 52])
-def test_ball_can_pass_above_and_below_defensive_wall(y):
-    ball = db.Ball()
-    ball.x, ball.y, ball.vx = 13, y, -5
-    ball.update_physics()
-    assert ball.x < db.DEFENSE_WALL_LEFT_X
-    assert ball.vx < 0
+def _step(world, left=Input(), right=Input(), ticks=1):
+    events = []
+    for _ in range(ticks):
+        events += world.step((left, right))
+    return events
 
 
-@pytest.mark.parametrize("mult", [1, 2])
-def test_speed_limit_applies_before_motion(mult):
-    ball = db.Ball()
-    ball.x, ball.y, ball.vx, ball.vy = 32, 10, 30, 0
-    ball.speed_mult = mult
-    ball.update_physics()
-    assert math.hypot(ball.x - 32, ball.y - 10) <= db.BALL_MAX_SPEED * mult + 1e-9
-    assert ball.get_speed() <= db.BALL_MAX_SPEED * mult
+def _kinds(events):
+    return [e.kind for e in events]
 
 
-@pytest.mark.parametrize("x,vx,scorer", [(1, -5, 1), (62, 5, 0)])
-def test_goal_crossing_scores_once(x, vx, scorer):
-    game = db.DeathBallGame()
-    game.ball.x, game.ball.y, game.ball.vx = x, 32, vx
-    game.update()
-    assert game.scores[scorer] == 1
-    assert sum(game.scores) == 1
-    for _ in range(db.FPS):
-        game.update()
-    assert sum(game.scores) == 1
-    assert game.round_pause == 0
+def _airborne(world, side=LEFT, y=30.0):
+    w = world.wizards[side]
+    w.x, w.y, w.vy, w.grounded, w.coyote = 32.0, y, 0.0, False, 0.0
+    return w
 
 
-@pytest.mark.parametrize("x,vx", [(2.1, -5), (60.9, 5)])
-def test_outer_wall_outside_goal_reflects(x, vx):
-    ball = db.Ball()
-    ball.x, ball.y, ball.vx = x, 10, vx
-    ball.update_physics()
-    assert ball.check_goal() == -1
-    assert ball.vx * vx < 0
-    assert 2 <= ball.x <= 61
+def _tap_jump(world, side=LEFT, down=False):
+    """Press then release jump, so the next tap is a fresh press."""
+    press = Input(jump=True, down=down)
+    pair = (press, Input()) if side == LEFT else (Input(), press)
+    events = world.step(pair)
+    events += _step(world, ticks=int(0.2 * W.TICK_RATE))
+    return events
 
 
-@pytest.mark.parametrize("y,vy", [(1.1, -5), (60.9, 5)])
-def test_vertical_boundaries_reflect(y, vy):
-    ball = db.Ball()
-    ball.y, ball.vy = y, vy
-    ball.update_physics()
-    assert ball.vy * vy < 0
-    assert 1 <= ball.y <= 61
+# -- mana -----------------------------------------------------------------
 
-
-def test_platform_collision_uses_crossing(monkeypatch):
-    monkeypatch.setattr(db, "PLATFORMS", [(25, 40, 30)])
-    ball = db.Ball()
-    ball.y, ball.vy = 25, 5
-    ball.update_physics()
-    assert ball.y <= 28
-    assert ball.vy < 0
-
-
-@pytest.mark.parametrize("scores,winner", [([1, 0], 0), ([0, 2], 1)])
-def test_timeout_awards_leader_and_stops_updates(scores, winner):
-    game = db.DeathBallGame()
-    game.scores, game.timer = scores, 1
-    game.update()
-    assert game.timer == 0
-    assert game.check_winner() == winner
-    snapshot = (game.tick, game.ball.x, game.ball.y, game.timer)
+def test_full_bar_is_five_flaps_then_fizzle():
+    world = _playing_world()
+    w = _airborne(world, y=40.0)
+    world.ball.x, world.ball.y = 5.0, 50.0
+    flaps = 0
     for _ in range(5):
-        game.update()
-    assert (game.tick, game.ball.x, game.ball.y, game.timer) == snapshot
+        w.vy = 0.0
+        events = _tap_jump(world)
+        flaps += _kinds(events).count("flap")
+        w.y = 40.0
+    assert flaps == 5
+    assert w.mana == pytest.approx(0.0)
+    w.vy = 0.0
+    events = _tap_jump(world)
+    assert "flap_fizzle" in _kinds(events)
+    assert "flap" not in _kinds(events)
 
 
-def test_tie_enters_overtime_and_next_goal_wins():
-    game = db.DeathBallGame()
-    game.scores, game.timer = [1, 1], 1
-    game.update()
-    assert game.sudden_death
-    assert game.ball.speed_mult == 2
-    assert game.check_winner() == -1
-    game.ball.x, game.ball.y, game.ball.vx = 62, 32, 5
-    game.update()
-    assert game.scores == [2, 1]
-    assert game.check_winner() == 0
-    assert game.ball.speed_mult == 2
+def test_mana_refills_only_on_the_ground():
+    arena = Arena()
+    w = Wizard(LEFT, (20.0, 40.0))
+    w.grounded, w.mana = False, 0.0
+    state = InputState()
+    for _ in range(10):
+        state.update(Input())
+        w.step(state, arena, W.TIMESTEP)
+        w.y, w.vy, w.grounded = 40.0, 0.0, False
+    assert w.mana == 0.0
+    w.x, w.y, w.grounded = 20.0, 0.0, True
+    for _ in range(W.TICK_RATE * 4):
+        state.update(Input())
+        w.step(state, arena, W.TIMESTEP)
+    assert w.mana == MAX_MANA
 
 
-def test_reset_and_pause_preserve_resources_and_freeze_actions():
-    game = db.DeathBallGame()
-    for wizard in (game.wizard1, game.wizard2):
-        wizard.jumps_left = 0
-        wizard.on_ground = False
-        wizard.mana = 20
-        wizard.blast_cooldown = 4
-        wizard.facing *= -1
-    game.reset_round()
-    for wizard, x, facing in ((game.wizard1, 16, 1), (game.wizard2, 48, -1)):
-        assert (wizard.x, wizard.y, wizard.facing) == (x, 62, facing)
-        assert wizard.on_ground and wizard.jumps_left == 2
-        assert (wizard.mana, wizard.blast_cooldown) == (20, 4)
-        game.apply_controls((1, True, True, True), (1, True, True, True))
-        assert (wizard.vx, wizard.vy, wizard.jumps_left, wizard.mana) == (0, 0, 2, 20)
-    timer = game.timer
-    game.update()
-    assert game.timer == timer
-    assert game.round_pause == db.FPS - 1
+def test_ground_jump_is_free():
+    world = _playing_world()
+    events = _step(world, Input(jump=True))
+    assert "jump" in _kinds(events) or "lift" in _kinds(events)
+    assert world.wizards[LEFT].mana == MAX_MANA
 
 
-@pytest.mark.parametrize("action", ["kick", "blast"])
-def test_impulses_obey_speed_cap(action):
-    game = db.DeathBallGame()
-    wizard = game.wizard1
-    game.ball.x, game.ball.y = wizard.x + 2, wizard.y
-    game.ball.vx = 5
-    wizard.vx = 8
-    if action == "kick":
-        assert game.kick_ball(wizard)
-    else:
-        assert game.magic_blast(wizard)
-    assert game.ball.get_speed() <= db.BALL_MAX_SPEED + 1e-9
+def test_blast_costs_three_flaps_and_fizzles_when_short():
+    assert BLAST_COST == 3 * FLAP_COST
+    world = _playing_world()
+    w = world.wizards[LEFT]
+    assert "blast" in _kinds(_step(world, Input(blast=True)))
+    assert w.mana == pytest.approx(MAX_MANA - BLAST_COST, abs=1.0)
+    w.mana, w.blast_cooldown = BLAST_COST - 1.0, 0.0
+    _step(world)
+    assert "blast_fizzle" in _kinds(_step(world, Input(blast=True)))
 
 
-def test_attack_ai_is_mirrored(monkeypatch):
-    monkeypatch.setattr(db.random, "random", lambda: 1)
-    game = db.DeathBallGame()
-    game.wizard1.x, game.wizard1.y = 28, 30
-    game.ball.x, game.ball.y = 32, 30
-    p1 = db._ai_control(game, game.wizard1, game.wizard2)
-    game.wizard2.x, game.wizard2.y = 35, 30
-    game.ball.x = 31
-    p2 = db._ai_control(game, game.wizard2, game.wizard1)
-    assert p1[0] == 1 and p2[0] == -1
-    assert p1[1:] == p2[1:]
+def test_blast_shoves_ball_and_knocks_back_foe():
+    world = _playing_world()
+    me, foe = world.wizards
+    me.x, foe.x = 30.0, 36.0
+    world.ball.x, world.ball.y = 34.0, 4.0
+    events = _step(world, Input(blast=True))
+    assert "hurt" in _kinds(events)
+    assert foe.stun > 0.0 and foe.vx > 0.0
+    assert world.ball.vx > 0.0 and world.ball.last_touch == LEFT
 
 
-def _run_frames(monkeypatch, game, frames, quit_requested=False):
+# -- moves and court --------------------------------------------------------
+
+def test_down_and_jump_on_the_ground_slides():
+    world = _playing_world()
+    events = _step(world, Input(move_x=1.0, down=True, jump=True))
+    w = world.wizards[LEFT]
+    assert "slide" in _kinds(events)
+    assert w.sliding() and w.vx > 0.0 and w.height() < 6.0
+
+
+def test_dive_falls_faster():
+    world = _playing_world()
+    a, b = world.wizards
+    for w in (a, b):
+        _airborne(world, w.side, y=40.0)
+    a.x, b.x = 10.0, 54.0
+    _step(world, Input(down=True), Input(), ticks=20)
+    assert a.y < b.y
+
+
+def test_wizard_wraps_through_the_floor_tunnel():
+    world = _playing_world()
+    w = world.wizards[LEFT]
+    w.x = 1.0
+    for _ in range(W.TICK_RATE):
+        _step(world, Input(move_x=-1.0))
+        if w.x > 32.0:
+            break
+    assert w.x > 50.0 and w.y == 0.0
+
+
+def test_side_walls_block_above_the_tunnel():
+    world = _playing_world()
+    w = _airborne(world, y=30.0)
+    w.x = 3.0
+    for _ in range(20):
+        w.vy = 0.0
+        _step(world, Input(move_x=-1.0))
+        w.y = 30.0
+    assert w.x == pytest.approx(2.0)
+
+
+def test_grate_holds_wizards_over_the_pit():
+    world = _playing_world()
+    w = world.wizards[LEFT]
+    w.x, w.y = GOAL_X[LEFT] + GOAL_WIDTH / 2, 0.0
+    _step(world, ticks=W.TICK_RATE)
+    assert w.y == 0.0 and w.grounded
+
+
+@pytest.mark.parametrize("defender, toucher, own", [(LEFT, RIGHT, False), (LEFT, LEFT, True), (RIGHT, LEFT, False)])
+def test_ball_through_the_grate_scores(defender, toucher, own):
+    world = _playing_world()
+    world.ball.x = GOAL_X[defender] + GOAL_WIDTH / 2
+    world.ball.y, world.ball.last_touch = 6.0, toucher
+    for w in world.wizards:
+        w.x = 32.0
+    events = []
+    for _ in range(W.TICK_RATE):
+        events += _step(world)
+        if world.phase == W.SCORED:
+            break
+    goals = [e for e in events if e.kind == "goal"]
+    assert len(goals) == 1
+    assert goals[0].side == 1 - defender and goals[0].own_goal is own
+    assert world.score[1 - defender] == 1
+
+
+def test_sudden_death_at_two_all_and_match_over_at_three():
+    world = _playing_world()
+    world.score = [2, 1]
+    world.phase, world.scorer, world.remaining = W.SCORED, RIGHT, W.TIMESTEP / 2
+    world.score[RIGHT] = 2
+    assert "sudden_death" in _kinds(_step(world))
+    assert world.phase == W.COUNTDOWN_PHASE and world.sudden_death()
+    world.phase, world.scorer, world.remaining = W.SCORED, LEFT, W.TIMESTEP / 2
+    world.score[LEFT] = 3
+    events = _step(world)
+    assert "match_over" in _kinds(events)
+    assert world.phase == W.OVER and world.winner == LEFT
+
+
+def test_countdown_then_kickoff():
+    world = W.World()
+    events = _step(world, ticks=int(W.COUNTDOWN * W.TICK_RATE) + 1)
+    assert [e.value for e in events if e.kind == "countdown"] == [2, 1]
+    assert _kinds(events)[-1] == "kickoff" and world.phase == W.PLAYING
+
+
+def test_ground_jump_under_the_ball_lifts_it():
+    world = _playing_world()
+    w = world.wizards[LEFT]
+    world.ball.x, world.ball.y = w.x + 3.0, 1.8
+    events = _step(world, Input(jump=True))
+    assert "lift" in _kinds(events)
+    assert world.ball.vy > 0.0 and world.ball.last_touch == LEFT
+
+
+# -- bubbles ----------------------------------------------------------------
+
+def test_held_flap_hardens_and_release_pops():
+    world = _playing_world()
+    _airborne(world, y=40.0)
+    events = _step(world, Input(jump=True), ticks=int(0.25 * W.TICK_RATE))
+    assert "flap" in _kinds(events) and "bubble_harden" in _kinds(events)
+    assert world.bubbles[0].hard
+    assert "bubble_pop" in _kinds(_step(world))
+    assert world.bubbles == []
+
+
+def test_soft_bubble_kicks_ball_and_pops():
+    world = _playing_world()
+    world._spawn_bubble(LEFT, 32.0, 20.0, False, [])
+    world.held = [None, None]
+    world.bubbles[0].age = 1.0
+    world.ball.x, world.ball.y, world.ball.vy = 32.0, 28.0, -10.0
+    events = []
+    for _ in range(W.TICK_RATE // 2):
+        events += _step(world)
+        if "bubble_hit" in _kinds(events):
+            break
+    assert "bubble_pop" in _kinds(events) and world.bubbles == []
+    assert world.ball.vy > 0.0 and world.ball.last_touch == LEFT
+
+
+def test_hard_bubble_bounces_ball_and_survives():
+    world = _playing_world()
+    world._spawn_bubble(RIGHT, 32.0, 20.0, False, [])
+    b = world.bubbles[0]
+    b.hard, b.age = True, 1.0
+    world.ball.x, world.ball.y, world.ball.vy = 32.0, 28.0, -40.0
+    events = []
+    for _ in range(W.TICK_RATE // 2):
+        events += world.step((Input(), Input(jump=True)))
+        if "bubble_hit" in _kinds(events):
+            break
+    assert any(e.kind == "bubble_hit" and e.hard for e in events)
+    assert world.bubbles == [b] and world.ball.vy > 0.0
+
+
+def test_at_most_two_bubbles_per_side():
+    world = _playing_world()
+    events = []
+    for i in range(3):
+        world._spawn_bubble(LEFT, 10.0 + i * 15.0, 40.0, False, events)
+    assert [b.x for b in world.bubbles] == [25.0, 40.0]
+    assert _kinds(events) == ["bubble_pop"]
+
+
+# -- bots -------------------------------------------------------------------
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_seeded_bot_matches_finish(seed):
+    world = W.World()
+    bots = (Bot(LEFT, 0.7, seed), Bot(RIGHT, 0.7, seed + 100))
+    for _ in range(W.TICK_RATE * 150):
+        world.step(tuple(b.think(world, W.TIMESTEP) for b in bots))
+        assert world.is_finite()
+        if world.phase == W.OVER:
+            break
+    assert world.phase == W.OVER and max(world.score) == W.WIN_SCORE
+
+
+def test_bot_does_not_flap_without_mana():
+    world = _playing_world()
+    w = _airborne(world, RIGHT, y=10.0)
+    w.mana = FLAP_COST - 1.0
+    world.ball.x, world.ball.y = w.x - 2.0, 30.0
+    bot = Bot(RIGHT, 1.0, 0)
+    assert not any(bot.think(world, W.TIMESTEP).jump for _ in range(20))
+
+
+def test_bot_climbs_to_a_ball_resting_on_a_ledge():
+    world = _playing_world()
+    events = []
+    bots = (Bot(LEFT, 1.0, 3), None)
+    world.wizards[RIGHT].x = 60.0
+    for _ in range(W.TICK_RATE * 8):
+        events += world.step((bots[0].think(world, W.TIMESTEP), Input()))
+        if world.ball.last_touch == LEFT:
+            break
+    assert world.ball.last_touch == LEFT
+
+
+# -- rendering --------------------------------------------------------------
+
+def test_renderer_draws_every_pose_and_event():
+    world = _playing_world()
+    renderer = Renderer(world, 0)
+    kinds = ["jump", "slide", "land", "lift", "flap", "flap_fizzle", "blast_fizzle", "blast",
+             "hurt", "touch", "bounce", "bump", "bubble_hit", "bubble_pop", "wrap", "goal",
+             "sudden_death", "countdown", "kickoff", "match_over", "bubble_harden"]
+    renderer.observe([Event(k, LEFT, 20.0, 10.0, value=100.0, hard=True) for k in kinds])
+    world._spawn_bubble(LEFT, 20.0, 30.0, True, [])
+    for pose in POSES:
+        renderer.pose = lambda _w, _s, pose=pose: pose
+        renderer.update(world, 1 / 30)
+        img = renderer.draw(world)
+        assert img.size == (64, 64) and img.getbbox() is not None
+
+
+def test_countdown_and_over_screens_render():
+    world = W.World()
+    renderer = Renderer(world, 0)
+    assert renderer.draw(world).getpixel((28, 26)) != renderer.background.getpixel((28, 26))
+    world.phase, world.winner = W.OVER, RIGHT
+    renderer.update(world, 1 / 30)
+    assert renderer.draw(world).size == (64, 64)
+
+
+# -- run loops --------------------------------------------------------------
+
+def _controller(frames, held=(), quit_requested=False):
     controller = create_autospec(Controller, instance=True)
     controller.poll_events.side_effect = frames
-    controller.is_pressed.return_value = quit_requested
+    controller.is_pressed.side_effect = lambda b: quit_requested or b in held
     controller.start_hold_seconds.return_value = 0
-    controller.get_direction.return_value = (1, 0)
-    matrix = create_autospec(RGBMatrix, instance=True)
-    monkeypatch.setattr(db, "DeathBallGame", lambda: game)
-    monkeypatch.setattr(db, "show_banner", lambda *args, **kwargs: None)
-    stops = iter([False] * len(frames) + [True])
+    controller.get_direction.return_value = None
+    return controller
+
+
+def _patch_loop(monkeypatch, frames, world=None):
+    stops = iter([False] * frames + [True])
     monkeypatch.setattr(db, "should_stop", lambda: next(stops))
-    monkeypatch.setattr(db.time, "time", lambda: 0)
     monkeypatch.setattr(db.time, "sleep", lambda _: None)
-    monkeypatch.setattr(db, "_ai_control", lambda *args: (0, False, False, False))
-    db._run_interactive(matrix, controller, 0)
-    return controller, matrix
+    monkeypatch.setattr(db, "show_banner", lambda *a, **k: None)
+    if world is not None:
+        monkeypatch.setattr(db, "World", lambda: world)
+
+    class Idle:
+        def __init__(self, *a, **k):
+            pass
+
+        def think(self, *_):
+            return Input()
+    monkeypatch.setattr(db, "Bot", Idle)
 
 
-@pytest.mark.parametrize("button", [Button.A, Button.UP, Button.B])
-def test_interactive_loop_preserves_first_poll_edges(monkeypatch, button):
-    game = db.DeathBallGame()
-    event = InputEvent(button, EventType.PRESSED, 0)
-    controller, matrix = _run_frames(monkeypatch, game, [[event], []])
-    assert controller.poll_events.call_count == 2
+@pytest.mark.parametrize("button", [Button.A, Button.UP])
+def test_interactive_tap_reaches_the_sim_within_one_frame(monkeypatch, button):
+    world = _playing_world()
+    _patch_loop(monkeypatch, 2, world)
+    matrix = create_autospec(RGBMatrix, instance=True)
+    controller = _controller([[InputEvent(button, EventType.PRESSED, 0)], []])
+    db._run_interactive(matrix, controller)
+    assert world.wizards[LEFT].vy > 0.0
     assert matrix.SetImage.call_count == 2
-    assert matrix.SetImage.call_args.args[0].size == (64, 64)
-    assert matrix.SetImage.call_args.args[0].getbbox() is not None
-    if button == Button.B:
-        assert game.wizard1.mana == 54
-    else:
-        assert game.wizard1.jumps_left == 1
-        assert game.wizard1.y < 62
 
 
-def test_up_and_a_together_do_not_consume_double_jump(monkeypatch):
-    game = db.DeathBallGame()
-    events = [InputEvent(b, EventType.PRESSED, 0) for b in (Button.UP, Button.A)]
-    _run_frames(monkeypatch, game, [events])
-    assert game.wizard1.jumps_left == 1
+def test_interactive_blast_press(monkeypatch):
+    world = _playing_world()
+    _patch_loop(monkeypatch, 1, world)
+    controller = _controller([[InputEvent(Button.B, EventType.PRESSED, 0)]])
+    db._run_interactive(create_autospec(RGBMatrix, instance=True), controller)
+    assert world.wizards[LEFT].mana < MAX_MANA - BLAST_COST + 1.0
 
 
-def test_interactive_pause_ignores_actions_but_quit_works(monkeypatch):
-    game = db.DeathBallGame()
-    game.reset_round()
-    events = [InputEvent(b, EventType.PRESSED, 0) for b in (Button.A, Button.B)]
-    _run_frames(monkeypatch, game, [events])
-    assert (game.wizard1.x, game.wizard1.jumps_left, game.wizard1.mana) == (16, 2, 100)
-    _, matrix = _run_frames(monkeypatch, game, [[]], quit_requested=True)
+def test_interactive_quit(monkeypatch):
+    _patch_loop(monkeypatch, 5)
+    matrix = create_autospec(RGBMatrix, instance=True)
+    db._run_interactive(matrix, _controller([[]] * 5, quit_requested=True))
     matrix.SetImage.assert_not_called()
 
 
-@pytest.mark.parametrize("seed", range(5))
-def test_seeded_demo_invariants(seed):
-    random.seed(seed)
-    game = db.DeathBallGame()
-    goals = matches = 0
-    for frame in range(6000):
-        controls = [db._ai_control(game, game.wizard1, game.wizard2),
-                    db._ai_control(game, game.wizard2, game.wizard1)]
-        game.apply_controls(*controls)
-        old_score = sum(game.scores)
-        game.update()
-        goals += sum(game.scores) - old_score
-        ball = game.ball
-        assert 0 <= ball.x <= 63 and 1 <= ball.y <= 61
-        assert ball.get_speed() <= db.BALL_MAX_SPEED * ball.speed_mult + 1e-9
-        if db.DEFENSE_WALL_TOP <= ball.y <= db.DEFENSE_WALL_BOTTOM:
-            for wall in (db.DEFENSE_WALL_LEFT_X, db.DEFENSE_WALL_RIGHT_X):
-                assert abs(ball.x - wall) >= 1.5 - 1e-9
-        if frame % 100 == 0:
-            assert game.draw().size == (64, 64)
-        if game.check_winner() >= 0:
-            matches += 1
-            game = db.DeathBallGame()
-    assert goals > 0
-    assert matches > 0
+def test_interactive_match_over_shows_result(monkeypatch):
+    world = _playing_world()
+    world.phase, world.scorer, world.remaining = W.SCORED, LEFT, W.TIMESTEP
+    world.score = [3, 1]
+    _patch_loop(monkeypatch, 3, world)
+    banners = []
+    monkeypatch.setattr(db, "show_banner", lambda m, lines, **k: banners.append(lines))
+    db._run_interactive(create_autospec(RGBMatrix, instance=True), _controller([[]] * 3))
+    assert banners[-1] == ["YOU WIN!", "3-1"]
 
 
 @pytest.mark.parametrize("interactive", [False, True])
 def test_run_renders_and_clears_matrix(monkeypatch, interactive):
+    _patch_loop(monkeypatch, 2)
     matrix = create_autospec(RGBMatrix, instance=True)
-    controller = create_autospec(Controller, instance=True) if interactive else None
-    if controller is not None:
-        controller.poll_events.return_value = []
-        controller.is_pressed.return_value = False
-        controller.start_hold_seconds.return_value = 0
-        controller.get_direction.return_value = None
-    stops = iter([False, False, True])
-    monkeypatch.setattr(db, "should_stop", lambda: next(stops))
-    monkeypatch.setattr(db.time, "time", lambda: 0)
-    monkeypatch.setattr(db.time, "sleep", lambda _: None)
-    monkeypatch.setattr(db, "show_banner", lambda *args, **kwargs: None)
+    controller = _controller([[], []]) if interactive else None
     db.run(matrix, duration=10, controller=controller)
     assert matrix.SetImage.call_count == 2
     assert matrix.SetImage.call_args.args[0].getbbox() is not None
     matrix.Clear.assert_called_once()
 
 
-@pytest.mark.parametrize("interactive", [False, True])
-def test_run_handles_match_winner(monkeypatch, interactive):
-    game = db.DeathBallGame()
-    game.scores, game.timer = [1, 0], 1
-    matrix = create_autospec(RGBMatrix, instance=True)
-    controller = create_autospec(Controller, instance=True) if interactive else None
-    if controller is not None:
-        controller.poll_events.return_value = []
-        controller.is_pressed.return_value = False
-        controller.start_hold_seconds.return_value = 0
-        controller.get_direction.return_value = None
-    factory = create_autospec(db.DeathBallGame, side_effect=[game, db.DeathBallGame()])
-    monkeypatch.setattr(db, "DeathBallGame", factory)
-    banners = []
-    monkeypatch.setattr(db, "show_banner", lambda matrix, lines, **kwargs: banners.append(lines))
-    stops = iter([False, True])
-    monkeypatch.setattr(db, "should_stop", lambda: next(stops))
-    monkeypatch.setattr(db.time, "time", lambda: 0)
-    db.run(matrix, duration=10, controller=controller)
-    assert banners[-1] == (["YOU WIN!", "1-0"] if interactive else ["P1 WINS", "1-0"])
-    assert factory.call_count == (1 if interactive else 2)
-    if interactive:
-        controller.rumble.assert_called_once_with(1.0, 300)
-    matrix.Clear.assert_called_once()
-
-
-@pytest.mark.parametrize("pause,finished", [(True, False), (False, True)])
-def test_actions_cannot_mutate_paused_or_finished_game(pause, finished):
-    game = db.DeathBallGame()
-    if pause:
-        game.reset_round()
-    if finished:
-        game.scores = [db.WIN_SCORE, 0]
-    before = vars(game.wizard1).copy()
-    assert not game.magic_blast(game.wizard1)
-    game.apply_controls((1, True, True, True), (1, True, True, True))
-    assert vars(game.wizard1) == before
-
-
-def test_wizard_platform_landing_restores_jumps(monkeypatch):
-    monkeypatch.setattr(db, "PLATFORMS", [(25, 40, 30)])
-    wizard = db.Wizard(32, 28, 1, 0)
-    wizard.jumps_left = 0
-    wizard.vy = 1
-    wizard.update_physics()
-    assert (wizard.y, wizard.vy, wizard.jumps_left) == (29, 0, 2)
-    assert wizard.on_ground
-
-
-def test_ball_reflection_uses_updated_velocity_in_remaining_substeps():
-    ball = db.Ball()
-    ball.x, ball.y, ball.vx = 12, 30, -5
-    ball.update_physics()
-    assert ball.vx > 0
-    assert ball.x > 13
-
-
-def test_separate_jump_edges_allow_double_jump(monkeypatch):
-    game = db.DeathBallGame()
-    press = InputEvent(Button.A, EventType.PRESSED, 0)
-    release = InputEvent(Button.A, EventType.RELEASED, 0)
-    _run_frames(monkeypatch, game, [[press], [release], [press]])
-    assert game.wizard1.jumps_left == 0
-    assert game.wizard1.vy == pytest.approx(db.DOUBLE_JUMP_VEL + db.GRAVITY)
-
-
-@pytest.mark.parametrize("caster", [0, 1])
-def test_both_players_retain_horizontal_blast_knockback(caster):
-    game = db.DeathBallGame()
-    game.wizard1.x, game.wizard1.y = 30, 40
-    game.wizard2.x, game.wizard2.y = 35, 40
-    controls = [(0, False, False, False), (0, False, False, False)]
-    controls[caster] = (0, False, True, False)
-    game.apply_controls(*controls)
-    opponent = game.wizard2 if caster == 0 else game.wizard1
-    assert opponent.vx == pytest.approx(2.7 if caster == 0 else -2.7)
-    old_x = opponent.x
-    game.update()
-    assert (opponent.x - old_x) * (1 if caster == 0 else -1) > 0
-
-
-@pytest.mark.parametrize("caster", [0, 1])
-def test_simultaneous_jump_cannot_erase_blast_knockback(caster):
-    game = db.DeathBallGame()
-    game.wizard1.x, game.wizard1.y = 30, 40
-    game.wizard2.x, game.wizard2.y = 35, 40
-    controls = [(0, True, False, False), (0, True, False, False)]
-    controls[caster] = (0, False, True, False)
-    game.apply_controls(*controls)
-    opponent = game.wizard2 if caster == 0 else game.wizard1
-    assert opponent.vy == pytest.approx(db.JUMP_VEL - 1.5)
+def test_frame_runs_fixed_ticks():
+    assert db.TICKS_PER_FRAME * db.FPS == W.TICK_RATE
+    world = W.World()
+    db._frame(world, Renderer(world, 0), lambda _t: IDLE)
+    assert world.tick == db.TICKS_PER_FRAME
+    assert math.isclose(world.remaining, W.COUNTDOWN - db.TICKS_PER_FRAME * W.TIMESTEP)
