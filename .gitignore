@@ -79,3 +79,6 @@ config/zelda_campaign_save.json
 config/zelda_campaign_save.json.*.tmp
 config/zelda_woods_save.json
 config/zelda_woods_save.json.*.tmp
+
+# Album art cover cache (re-downloadable)
+logs/album_art_cache/
