@@ -72,52 +72,42 @@ def _ev(button, etype=EventType.PRESSED):
 # Galaga
 # ---------------------------------------------------------------------------
 class TestGalagaInteractive:
-    def test_manual_update_clamps_to_playfield(self):
-        from src.display import galaga
+    def test_move_clamps_to_playfield(self):
+        from src.display.galaga import game as g
 
-        ship = galaga.Ship()
+        game = g.Game(0)
         for _ in range(200):
-            ship.manual_update(-5, -5, False)
-        assert ship.x >= 2
-        assert ship.y >= galaga.HEIGHT - 18
-        for _ in range(400):
-            ship.manual_update(5, 5, False)
-        assert ship.x <= galaga.WIDTH - 3
-        assert ship.y <= galaga.HEIGHT - 3
+            game.move(-1, -1)
+        assert game.ship.x >= g.SHIP_MIN_X and game.ship.y >= g.SHIP_TOP
+        for _ in range(200):
+            game.move(1, 1)
+        assert game.ship.x <= g.SHIP_MAX_X and game.ship.y <= g.SHIP_Y
 
-    def test_manual_update_ticks_cooldown_when_not_firing(self):
-        """The cooldown must drain between shots, or fire stays locked out."""
-        from src.display import galaga
+    def test_fire_rate_is_limited(self):
+        """Holding fire cannot emit a bullet on every single tick."""
+        from src.display.galaga import game as g
 
-        ship = galaga.Ship()
-        ship.shoot()
-        assert ship.cooldown > 0
-        before = ship.cooldown
-        ship.manual_update(0, 0, False)
-        assert ship.cooldown < before
-
-    def test_fire_rate_is_limited_by_cooldown(self):
-        """Holding fire cannot emit a bullet on every single frame."""
-        from src.display import galaga
-
-        ship = galaga.Ship()
+        game = g.Game(0)
+        fired = 0
         for _ in range(10):
-            ship.manual_update(0, 0, True)
-        # 10 frames of held fire must not produce 10 bullets.
-        assert 0 < len(ship.bullets) < 10
+            fired += game.fire()
+            game.tick()
+        assert 0 < fired < 10
 
-    def test_bullets_travel_upward_and_expire(self):
+    def test_a_and_b_both_fire(self):
         from src.display import galaga
 
-        ship = galaga.Ship()
-        ship.manual_update(0, 0, True)
-        assert ship.bullets
-        start_y = ship.bullets[0][1]
-        ship.manual_update(0, 0, False)
-        assert ship.bullets[0][1] < start_y
-        for _ in range(60):
-            ship.manual_update(0, 0, False)
-        assert ship.bullets == []
+        for button in (Button.A, Button.B):
+            ctrl = FakeController(held={button: True})
+            assert galaga._read_input(ctrl, [])[2]
+        assert galaga._read_input(FakeController(), [_ev(Button.B)])[2]
+        assert not galaga._read_input(FakeController(), [])[2]
+
+    def test_direction_is_passed_through(self):
+        from src.display import galaga
+
+        ctrl = FakeController(directions=(-1, 1))
+        assert galaga._read_input(ctrl, [])[:2] == (-1, 1)
 
     def test_quit_gesture_returns(self, matrix):
         from src.display import galaga
@@ -130,14 +120,14 @@ class TestGalagaInteractive:
         from src.display import galaga
 
         ctrl = FakeController(
-            events_script=[[_ev(Button.A)], [], [_ev(Button.A)]],
+            events_script=[[_ev(Button.A)], [], [_ev(Button.B)]],
             directions=[(-1, 0), (1, 0), (0, -1), (0, 1)],
             quit_after=6,
         )
         galaga.run(matrix, duration=60, controller=ctrl)
-        assert ctrl.poll_count >= 1
+        assert ctrl.poll_count >= 6
 
-    def test_demo_mode_unchanged(self, matrix):
+    def test_demo_mode_runs(self, matrix):
         from src.display import galaga
 
         galaga.run(matrix, duration=1)
