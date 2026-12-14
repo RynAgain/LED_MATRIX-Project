@@ -158,32 +158,26 @@ class TestTetrisInteractive:
         """Direct method calls change piece position/rotation."""
         from src.display import tetris
 
-        game = tetris.TetrisGame()
-        x0, rot0 = game.current_x, game.current_rot
-        moved = game.move(-1)
-        assert moved is True
-        assert game.current_x == x0 - 1
-        game.rotate(cw=True)
-        # O-piece rotations are identical; just assert no crash + valid rot range.
-        assert 0 <= game.current_rot < 4
+        game = tetris.Game(seed=0)
+        x0 = game.piece.x
+        assert game.move(-1) is True
+        assert game.piece.x == x0 - 1
+        game.rotate(1)
+        assert 0 <= game.piece.rot < 4
 
     def test_topping_out_returns(self, matrix):
         """A game-over (top-out) ends run() and returns."""
-        from src.display import tetris
-
-        game = tetris.TetrisGame()
-        game.game_over = True  # force top-out
-        # Patch TetrisGame so the interactive loop sees an immediate game over.
         import src.display.tetris as t
 
-        orig = t.TetrisGame
-        t.TetrisGame = lambda: game
+        game = t.Game(seed=0)
+        game.over = True
+        orig = t.Game
+        t.Game = lambda: game
         try:
             ctrl = FakeController(quit_after=None)
             t.run(matrix, duration=60, controller=ctrl)
         finally:
-            t.TetrisGame = orig
-        # Game-over path shows feedback (rumble) and returns.
+            t.Game = orig
         assert ctrl.rumble_calls
 
     def test_demo_mode_unchanged(self, matrix):
