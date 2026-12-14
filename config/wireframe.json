@@ -4,11 +4,16 @@
     "tetrahedron": true,
     "octahedron": true,
     "icosahedron": true,
+    "dodecahedron": true,
     "diamond": true,
     "pyramid": true,
     "star": true,
-    "torus": true
+    "torus": true,
+    "sphere": true,
+    "knot": true,
+    "tesseract": true
   },
   "seconds_per_shape": 5,
-  "rotation_speed": 1.0
+  "rotation_speed": 1.0,
+  "style": "solid"
 }
