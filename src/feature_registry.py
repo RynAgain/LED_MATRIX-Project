@@ -34,6 +34,7 @@ FEATURE_MODULES = {
     "galaga": "src.display.galaga",
     "missile_command": "src.display.missile_command",
     "ring_world": "src.display.ring_world",
+    "austin_drive": "src.display.austin_drive",
     "space_invaders": "src.display.space_invaders",
     "logo_wholefoods": "src.display.logo_wholefoods",
     "github_stats": "src.display.github_stats",
