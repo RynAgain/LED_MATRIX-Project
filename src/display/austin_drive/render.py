@@ -1,0 +1,662 @@
+"""Chase-camera 3D view of downtown Austin, FSD-visualiser style, for 64x64."""
+
+import math
+from functools import lru_cache
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from src.display._fonts import _draw_tiny, _tiny_width
+from src.display.austin_drive.sim import CAR_LENGTH
+
+WIDTH = HEIGHT = 64
+FOCAL = 44.0
+CENTER_X = 32.0
+CENTER_Y = 30.0
+NEAR = 0.4
+CAM_BACK = 13.0
+CAM_UP = 5.5
+CAM_PITCH = math.radians(9)
+CAM_TURN_RATE = 3.5
+VIEW = 520.0
+ROAD_VIEW = 230.0
+MARK_VIEW = 70.0
+CAR_VIEW = 160.0
+SIGNAL_VIEW = 140.0
+SHORT_FAR = 170.0
+CAR_WIDTH = 1.9
+CAR_HEIGHT = 1.45
+PATH_WIDTH = 1.6
+FLOOR = 3.6
+DASH = 3.0
+LANE_HALF = 1.65
+LOCAL_STEP = 60.0
+LANDMARK = 3
+FLOODLIGHT = 0.8
+HIGHWAYS = ("motorway", "trunk", "motorway_link", "trunk_link")
+
+KIND_COLORS = {
+    0: (150, 138, 124), 1: (176, 150, 120), 2: (112, 132, 152),
+    3: (212, 150, 120), 4: (128, 126, 120), 5: (178, 160, 130),
+}
+SUN = (0.55, -0.62, 0.56)
+
+DAY = {
+    "sky_top": (40, 90, 170), "sky_low": (150, 185, 215), "ground": (104, 98, 88),
+    "road": (46, 46, 52), "highway": (54, 54, 60), "water": (40, 90, 140), "park": (54, 96, 50),
+    "island": (60, 92, 52), "mark": (190, 190, 190), "yellow": (200, 170, 40),
+    "light": 1.0, "windows": False,
+}
+NIGHT = {
+    "sky_top": (4, 6, 18), "sky_low": (22, 26, 52), "ground": (26, 25, 28),
+    "road": (14, 14, 18), "highway": (18, 18, 22), "water": (10, 20, 44), "park": (12, 26, 14),
+    "island": (14, 26, 16), "mark": (90, 90, 90), "yellow": (110, 90, 20),
+    "light": 0.32, "windows": True,
+}
+DUSK = {
+    "sky_top": (40, 40, 100), "sky_low": (220, 120, 80), "ground": (70, 62, 60),
+    "road": (34, 32, 36), "highway": (40, 38, 42), "water": (40, 60, 110), "park": (40, 64, 40),
+    "island": (44, 64, 40), "mark": (150, 140, 130), "yellow": (170, 130, 40),
+    "light": 0.7, "windows": True,
+}
+PATH = (40, 130, 255)
+LEAD = (60, 230, 255)
+EGO = (235, 235, 240)
+SIGNAL_RGB = {"green": (40, 230, 90), "yellow": (250, 200, 30), "red": (255, 40, 30)}
+HUD_BG = (0, 0, 0)
+HUD_TEXT = (220, 230, 240)
+HUD_DIM = (120, 140, 160)
+CREDIT = "MAP: OSM"
+
+
+@lru_cache(maxsize=256)
+def _tiny_mask(text):
+    mask = Image.new("L", (max(1, _tiny_width(text)), 5), 0)
+    _draw_tiny(mask, text, 0, 0, 255)
+    return mask
+
+
+def _tiny(image, text, x, y, color):
+    """Cached-mask version of _draw_tiny; returns the text width."""
+    if text:
+        image.paste(color, (int(x), int(y)), _tiny_mask(text))
+    return _tiny_width(text)
+
+
+def _mix(a, b, k):
+    return tuple(int(x + (y - x) * k) for x, y in zip(a, b))
+
+
+def palette(hour):
+    """Lighting for *hour* (0-24, local time)."""
+    if 7.5 <= hour < 18.5:
+        return dict(DAY)
+    if hour < 5.5 or hour >= 20.5:
+        return dict(NIGHT)
+    if hour < 7.5:
+        lo, hi, k = NIGHT, DAY, (hour - 5.5) / 2.0
+    else:
+        lo, hi, k = DAY, NIGHT, (hour - 18.5) / 2.0
+    mid = DUSK
+    if k < 0.5:
+        a, b, f = lo, mid, k * 2
+    else:
+        a, b, f = mid, hi, (k - 0.5) * 2
+    out = {}
+    for key in DAY:
+        va, vb = a[key], b[key]
+        if isinstance(va, tuple):
+            out[key] = _mix(va, vb, f)
+        elif isinstance(va, bool):
+            out[key] = va if f < 0.5 else vb
+        else:
+            out[key] = va + (vb - va) * f
+    return out
+
+
+class Camera:
+    def __init__(self, x, y, heading):
+        self.heading = heading
+        self.update(x, y, heading, 0.0)
+
+    def update(self, x, y, heading, dt):
+        d = (heading - self.heading + math.pi) % (2 * math.pi) - math.pi
+        self.heading += d * min(1.0, CAM_TURN_RATE * dt) if dt else d
+        ch, sh = math.cos(self.heading), math.sin(self.heading)
+        self.ch, self.sh = ch, sh
+        self.x, self.y, self.z = x - ch * CAM_BACK, y - sh * CAM_BACK, CAM_UP
+        self.cp, self.sp = math.cos(CAM_PITCH), math.sin(CAM_PITCH)
+
+    def to_cam(self, x, y, z):
+        dx, dy = x - self.x, y - self.y
+        fwd = dx * self.ch + dy * self.sh
+        right = dx * self.sh - dy * self.ch
+        up = z - self.z
+        return right, fwd * self.cp - up * self.sp, fwd * self.sp + up * self.cp
+
+    def horizon(self):
+        return CENTER_Y - FOCAL * self.sp / self.cp
+
+
+def clip_project(cam_pts):
+    """Clip a camera-space polygon to the near plane and project to pixels."""
+    out = []
+    n = len(cam_pts)
+    for i in range(n):
+        a = cam_pts[i]
+        b = cam_pts[(i + 1) % n]
+        a_in, b_in = a[1] >= NEAR, b[1] >= NEAR
+        if a_in:
+            out.append(a)
+        if a_in != b_in:
+            t = (NEAR - a[1]) / (b[1] - a[1])
+            out.append((a[0] + (b[0] - a[0]) * t, NEAR, a[2] + (b[2] - a[2]) * t))
+    return [(CENTER_X + FOCAL * r / d, CENTER_Y - FOCAL * v / d) for r, d, v in out]
+
+
+def _clip_segment(a, b):
+    if a[1] < NEAR and b[1] < NEAR:
+        return None
+    if a[1] < NEAR or b[1] < NEAR:
+        t = (NEAR - a[1]) / (b[1] - a[1])
+        c = (a[0] + (b[0] - a[0]) * t, NEAR, a[2] + (b[2] - a[2]) * t)
+        a, b = (c, b) if a[1] < NEAR else (a, c)
+    return [(CENTER_X + FOCAL * p[0] / p[1], CENTER_Y - FOCAL * p[2] / p[1]) for p in (a, b)]
+
+
+def _dashes(edge, offset, dashed, kind):
+    out = []
+    s, on, prev = 0.0, True, None
+    while s <= edge.length + 1e-6:
+        x, y, h = edge.sample(s)
+        p = (x + math.sin(h) * offset, y - math.cos(h) * offset)
+        if prev is not None and on:
+            out.append((prev[0], prev[1], p[0], p[1], kind))
+        prev = p
+        s += DASH
+        if dashed:
+            on = not on
+    return out
+
+
+def _cam_np(cam, x, y, z):
+    dx, dy = x - cam.x, y - cam.y
+    fwd = dx * cam.ch + dy * cam.sh
+    right = dx * cam.sh - dy * cam.ch
+    up = z - cam.z
+    return right, fwd * cam.cp - up * cam.sp, fwd * cam.sp + up * cam.cp
+
+
+def _in_view(cam, pts, radius, max_dist):
+    d = pts - (cam.x, cam.y)
+    fwd = d[:, 0] * cam.ch + d[:, 1] * cam.sh
+    side = np.abs(d[:, 0] * cam.sh - d[:, 1] * cam.ch)
+    dist = np.hypot(d[:, 0], d[:, 1])
+    return (fwd > -radius) & (side < fwd * 0.85 + radius + 2) & (dist < max_dist + radius), dist
+
+
+def _fog_np(rgb, dist, pal):
+    k = (np.minimum(1.0, dist / VIEW) ** 1.4 * 0.8)[:, None]
+    return (rgb + (np.array(pal["sky_low"], dtype=float) - rgb) * k).astype(int)
+
+
+class Renderer:
+    def __init__(self, world):
+        self.world = world
+        self.b_center = np.array([(b.cx, b.cy) for b in world.buildings], dtype=float).reshape(-1, 2)
+        self.b_radius = np.array([b.radius for b in world.buildings], dtype=float)
+        self.b_top = np.array([b.base + b.height for b in world.buildings], dtype=float)
+        self.b_colors = [self._building_color(b) for b in world.buildings]
+        self.b_rgb = np.array(self.b_colors, dtype=float).reshape(-1, 3)
+        self._ego = None
+        self._build_faces()
+        self._build_roads()
+        self._build_marks()
+        self._local_at = None
+
+    def _local(self, cam):
+        """Index subsets near the camera, refreshed only after it moves LOCAL_STEP metres."""
+        at = self._local_at
+        if at is None or math.hypot(cam.x - at[0], cam.y - at[1]) > LOCAL_STEP:
+            c = np.array([cam.x, cam.y])
+
+            def near(pts, reach):
+                return np.nonzero(np.hypot(*(pts - c).T) < reach + LOCAL_STEP)[0] if len(pts) else np.zeros(0, int)
+            self._local_at = (cam.x, cam.y)
+            self._near_b = near(self.b_center, VIEW + self.b_radius)
+            self._near_r = near(self.r_mid, ROAD_VIEW + 40)
+            self._near_m = near((self.m_a + self.m_b) / 2, MARK_VIEW + DASH)
+            mask = np.zeros(len(self.b_radius), bool)
+            mask[self._near_b] = True
+            self._near_f = np.nonzero(mask[self.f_bld])[0] if len(self.f_bld) else np.zeros(0, int)
+        return self._near_b, self._near_r, self._near_m, self._near_f
+
+    def _build_faces(self):
+        rows = []
+        for i, b in enumerate(self.world.buildings):
+            ring = b.ring
+            n = len(ring)
+            for k in range(n):
+                (ax, ay), (bx, by) = ring[k], ring[(k + 1) % n]
+                nx, ny = by - ay, -(bx - ax)
+                norm = math.hypot(nx, ny) or 1.0
+                lam = max(0.0, (nx * SUN[0] + ny * SUN[1]) / norm)
+                rows.append((ax, ay, bx, by, nx / norm, ny / norm, lam, i))
+        f = np.array(rows, dtype=float).reshape(-1, 8)
+        self.f_a, self.f_b = f[:, 0:2], f[:, 2:4]
+        self.f_mid = (self.f_a + self.f_b) / 2
+        self.f_n, self.f_lam = f[:, 4:6], f[:, 6]
+        self.f_bld = f[:, 7].astype(int)
+        kinds = np.array([b.kind for b in self.world.buildings], dtype=int).reshape(-1)
+        self.f_landmark = kinds[self.f_bld] == LANDMARK if len(kinds) else np.zeros(0, bool)
+        base = np.array([b.base for b in self.world.buildings], dtype=float).reshape(-1)
+        self.f_z0 = base[self.f_bld] if len(base) else np.zeros(0)
+        self.f_z1 = self.b_top[self.f_bld] if len(base) else np.zeros(0)
+
+    def _build_roads(self):
+        quads = [item[0] for item in self.world.road_quads]
+        self.r_quad = np.array(quads, dtype=float).reshape(-1, 4, 2)
+        self.r_mid = self.r_quad.mean(axis=1)
+        self.r_rad = np.max(np.hypot(*(self.r_quad - self.r_mid[:, None, :]).transpose(2, 0, 1)), axis=1) \
+            if len(quads) else np.zeros(0)
+        self.r_highway = np.array([item[1] in HIGHWAYS for item in self.world.road_quads], dtype=bool)
+
+    def _build_marks(self):
+        segs = []
+        for edge in self.world.edges:
+            if edge.two_way and edge.twin is not None and edge.id > edge.twin.id:
+                segs.extend(_dashes(edge, 0.0, False, 1))
+            for k in range(1, edge.lanes):
+                off = edge.lane_offset(k) + LANE_HALF if edge.two_way else edge.lane_offset(k) - LANE_HALF
+                segs.extend(_dashes(edge, off, True, 0))
+        m = np.array(segs, dtype=float).reshape(-1, 5)
+        self.m_a, self.m_b, self.m_kind = m[:, 0:2], m[:, 2:4], m[:, 4].astype(int)
+
+    @staticmethod
+    def _building_color(b):
+        base = KIND_COLORS.get(b.kind, KIND_COLORS[0])
+        jitter = ((b.seed * 2654435761) % 41) - 20
+        return tuple(max(0, min(255, c + jitter)) for c in base)
+
+    # --- frame ---
+
+    def render(self, traffic, cam, hour=12.0, hud=True):
+        pal = palette(hour)
+        self._ego = traffic.ego
+        image = Image.new("RGB", (WIDTH, HEIGHT), pal["ground"])
+        draw = ImageDraw.Draw(image)
+        self._sky(draw, cam, pal)
+        self._ground(draw, cam, pal)
+        self._markings(draw, cam, pal)
+        self._path(draw, cam, traffic)
+        self._objects(draw, cam, traffic, pal, hour)
+        if hud:
+            self._hud(image, draw, traffic)
+        return image
+
+    def _fog(self, color, dist, pal):
+        k = min(1.0, dist / VIEW) ** 1.4 * 0.8
+        return _mix(color, pal["sky_low"], k)
+
+    def _sky(self, draw, cam, pal):
+        horizon = int(cam.horizon())
+        for y in range(max(0, horizon + 2)):
+            k = y / max(1, horizon + 1)
+            draw.line([(0, y), (WIDTH - 1, y)], fill=_mix(pal["sky_top"], pal["sky_low"], k))
+
+    def _visible(self, cam, x, y, radius):
+        dx, dy = x - cam.x, y - cam.y
+        fwd = dx * cam.ch + dy * cam.sh
+        if fwd < -radius:
+            return False
+        side = abs(dx * cam.sh - dy * cam.ch)
+        return side < fwd * 0.85 + radius + 2
+
+    def _ground_poly(self, draw, cam, ring, color):
+        pts = clip_project([cam.to_cam(x, y, 0.0) for x, y in ring])
+        if len(pts) >= 3:
+            draw.polygon(pts, fill=color)
+
+    def _ground(self, draw, cam, pal):
+        world = self.world
+        fx, fy = cam.x + cam.ch * VIEW * 0.45, cam.y + cam.sh * VIEW * 0.45
+        items = world.ground_grid.query(fx, fy, VIEW * 0.55)
+        for kind in ("water", "island", "park"):
+            for k, ring in items:
+                if k == kind:
+                    self._ground_poly(draw, cam, ring, pal[kind])
+        self._roads(draw, cam, pal)
+
+    def _roads(self, draw, cam, pal):
+        near = self._local(cam)[1]
+        if not len(near):
+            return
+        keep, dist = _in_view(cam, self.r_mid[near], self.r_rad[near], ROAD_VIEW)
+        idx = near[keep]
+        dist = dist[keep]
+        if not len(idx):
+            return
+        q = self.r_quad[idx]
+        r, d, v = _cam_np(cam, q[:, :, 0], q[:, :, 1], 0.0)
+        ok = (d >= NEAR).all(axis=1)
+        dd = np.where(ok[:, None], d, 1.0)
+        sx = CENTER_X + FOCAL * r / dd
+        sy = CENTER_Y - FOCAL * v / dd
+        base = np.where(self.r_highway[idx][:, None], np.array(pal["highway"], float), np.array(pal["road"], float))
+        colors = [tuple(c) for c in _fog_np(base, dist, pal).tolist()]
+        coords = np.stack([sx, sy], axis=2).tolist()
+        order = np.argsort(-dist)
+        for k in order.tolist():
+            if ok[k]:
+                draw.polygon([tuple(p) for p in coords[k]], fill=colors[k])
+            else:
+                poly = clip_project(list(zip(r[k].tolist(), d[k].tolist(), v[k].tolist())))
+                if len(poly) >= 3:
+                    draw.polygon(poly, fill=colors[k])
+
+    def _markings(self, draw, cam, pal):
+        near = self._local(cam)[2]
+        if not len(near):
+            return
+        mid = (self.m_a[near] + self.m_b[near]) / 2
+        keep, _dist = _in_view(cam, mid, DASH, MARK_VIEW)
+        idx = near[keep]
+        if not len(idx):
+            return
+        ra, da, va = _cam_np(cam, self.m_a[idx, 0], self.m_a[idx, 1], 0.02)
+        rb, db, vb = _cam_np(cam, self.m_b[idx, 0], self.m_b[idx, 1], 0.02)
+        ok = (da >= NEAR) & (db >= NEAR)
+        da, db = np.where(ok, da, 1.0), np.where(ok, db, 1.0)
+        seg = np.stack([CENTER_X + FOCAL * ra / da, CENTER_Y - FOCAL * va / da,
+                        CENTER_X + FOCAL * rb / db, CENTER_Y - FOCAL * vb / db], axis=1)[ok].tolist()
+        kinds = self.m_kind[idx][ok].tolist()
+        colors = (pal["mark"], pal["yellow"])
+        for (x0, y0, x1, y1), kind in zip(seg, kinds):
+            draw.line([(x0, y0), (x1, y1)], fill=colors[kind])
+
+    def _path(self, draw, cam, traffic):
+        pts = traffic.planned_path()
+        if len(pts) < 2:
+            return
+        half = PATH_WIDTH / 2
+        for i in range(len(pts) - 1):
+            (ax, ay), (bx, by) = pts[i], pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            norm = math.hypot(dx, dy) or 1.0
+            nx, ny = dy / norm * half, -dx / norm * half
+            quad = [(ax - nx, ay - ny), (bx - nx, by - ny), (bx + nx, by + ny), (ax + nx, ay + ny)]
+            fade = 1.0 - i / len(pts) * 0.6
+            color = tuple(int(c * fade) for c in PATH)
+            poly = clip_project([cam.to_cam(x, y, 0.03) for x, y in quad])
+            if len(poly) >= 3:
+                draw.polygon(poly, fill=color)
+
+    # --- buildings, cars and signals, painted far to near ---
+
+    def _objects(self, draw, cam, traffic, pal, hour):
+        others = []
+        lead = self._lead(traffic)
+        for veh in traffic.vehicles:
+            x, y, h = veh.pose()
+            dist = math.hypot(x - cam.x, y - cam.y)
+            if dist < CAR_VIEW and self._visible(cam, x, y, CAR_LENGTH):
+                others.append((dist, "car", (veh, x, y, h, veh is lead)))
+        for node in self.world.signal_grid.query(cam.x + cam.ch * SIGNAL_VIEW * 0.5,
+                                                 cam.y + cam.sh * SIGNAL_VIEW * 0.5, SIGNAL_VIEW * 0.6):
+            if not node.ins:
+                continue
+            dist = math.hypot(node.x - cam.x, node.y - cam.y)
+            if dist < SIGNAL_VIEW and self._visible(cam, node.x, node.y, 2.0):
+                others.append((dist, "signal", node))
+        others.sort(key=lambda it: -it[0])
+        pending = iter(others)
+        nxt = next(pending, None)
+
+        def flush(limit):
+            nonlocal nxt
+            while nxt is not None and nxt[0] > limit:
+                dist, kind, obj = nxt
+                if kind == "car":
+                    self._car(draw, cam, *obj, dist, pal)
+                else:
+                    self._signal(draw, cam, obj, traffic, dist)
+                nxt = next(pending, None)
+
+        for bdist, b, faces in self._building_faces(cam, pal):
+            flush(bdist)
+            for poly, color, stripes in faces:
+                draw.polygon(poly, fill=color)
+                for seg, stripe in stripes:
+                    draw.line(seg, fill=stripe)
+            self._roof(draw, cam, b, bdist, pal)
+        flush(-1.0)
+
+    def _building_faces(self, cam, pal):
+        """[(distance, building, [(polygon, colour, stripes)])], far to near."""
+        near_b, _r, _m, near_f = self._local(cam)
+        if not len(near_b):
+            return []
+        keep = np.zeros(len(self.b_radius), bool)
+        bdist = np.zeros(len(self.b_radius))
+        vis, dist_b = _in_view(cam, self.b_center[near_b], self.b_radius[near_b], VIEW)
+        top = self.b_top[near_b]
+        vis &= (dist_b < SHORT_FAR) | (top > 22.0)
+        vis &= top * FOCAL / np.maximum(dist_b, 1.0) > 0.6
+        keep[near_b] = vis
+        bdist[near_b] = dist_b
+        fb = self.f_bld
+        f_mid = self.f_mid[near_f]
+        front = (self.f_n[near_f] * (np.array([cam.x, cam.y]) - f_mid)).sum(axis=1) > 0
+        sel = near_f[keep[fb[near_f]] & front]
+        if not len(sel):
+            return []
+        a, b = self.f_a[sel], self.f_b[sel]
+        z0, z1 = self.f_z0[sel], self.f_z1[sel]
+        xs = np.stack([a[:, 0], b[:, 0], b[:, 0], a[:, 0]], axis=1)
+        ys = np.stack([a[:, 1], b[:, 1], b[:, 1], a[:, 1]], axis=1)
+        zs = np.stack([z0, z0, z1, z1], axis=1)
+        r, d, v = _cam_np(cam, xs, ys, zs)
+        ok = (d >= NEAR).all(axis=1)
+        dd = np.where(ok[:, None], d, 1.0)
+        coords = np.stack([CENTER_X + FOCAL * r / dd, CENTER_Y - FOCAL * v / dd], axis=2).tolist()
+        fdist = np.hypot(*(self.f_mid[sel] - (cam.x, cam.y)).T)
+        light = np.where(self.f_landmark[sel], max(pal["light"], FLOODLIGHT), pal["light"])
+        shade = ((0.5 + 0.5 * self.f_lam[sel]) * light)[:, None]
+        colors = _fog_np(self.b_rgb[fb[sel]] * shade, fdist, pal).tolist()
+        bld = fb[sel]
+        order = np.lexsort((-fdist, bld, -bdist[bld])).tolist()
+        buildings = self.world.buildings
+        out = []
+        current = None
+        rl, dl, vl = r.tolist(), d.tolist(), v.tolist()
+        fd_l, bld_l, z0_l, z1_l = fdist.tolist(), bld.tolist(), z0.tolist(), z1.tolist()
+        for k in order:
+            bi = bld_l[k]
+            if current is None or current[1] is not buildings[bi]:
+                current = (float(bdist[bi]), buildings[bi], [])
+                out.append(current)
+            color = tuple(colors[k])
+            if ok[k]:
+                poly = [tuple(p) for p in coords[k]]
+            else:
+                poly = clip_project(list(zip(rl[k], dl[k], vl[k])))
+                if len(poly) < 3:
+                    continue
+            stripes = []
+            b_obj = current[1]
+            if ok[k] and fd_l[k] < 150 and b_obj.height > 6:
+                stripes = self._stripes(b_obj, rl[k], dl[k], vl[k], z0_l[k], z1_l[k], fd_l[k], color, pal)
+            current[2].append((poly, color, stripes))
+        return out
+
+    def _stripes(self, b, r, d, v, z0, z1, fd, color, pal):
+        """Floor lines across a wall; camera-space values are linear in height."""
+        spacing = FLOOR * (1 if fd < 70 else 2)
+        span = z1 - z0
+        out = []
+        z = z0 + spacing * 0.6
+        k = 0
+        windows = pal["windows"]
+        while z < z1 - 1.0:
+            f = (z - z0) / span
+            ra, da, va = r[0], d[0] + (d[3] - d[0]) * f, v[0] + (v[3] - v[0]) * f
+            rb, db, vb = r[1], d[1] + (d[2] - d[1]) * f, v[1] + (v[2] - v[1]) * f
+            seg = [(CENTER_X + FOCAL * ra / da, CENTER_Y - FOCAL * va / da),
+                   (CENTER_X + FOCAL * rb / db, CENTER_Y - FOCAL * vb / db)]
+            if windows:
+                lit = ((b.seed * 31 + k * 17) % 7) < 4
+                stripe = self._fog(_mix((250, 200, 110), color, 0.35), fd, pal) if lit else color
+            else:
+                stripe = _mix(color, (30, 40, 60) if b.kind == 2 else (20, 20, 20), 0.35)
+            out.append((seg, stripe))
+            z += spacing
+            k += 1
+        return out
+
+    def _roof(self, draw, cam, b, dist, pal):
+        z1 = b.base + b.height
+        if cam.z <= z1 and b.kind != LANDMARK:
+            return
+        top = clip_project([cam.to_cam(x, y, z1) for x, y in b.ring])
+        if len(top) >= 3:
+            light = max(pal["light"], FLOODLIGHT) if b.kind == LANDMARK else pal["light"]
+            roof = tuple(int(c * (0.9 if b.kind == LANDMARK else 0.75) * light) for c in self.b_colors[b.seed])
+            draw.polygon(top, fill=self._fog(roof, dist, pal))
+
+    def _lead(self, traffic):
+        ego = traffic.ego
+        best = None
+        for o in traffic.npcs:
+            if o.edge is ego.edge and o.s > ego.s and abs(o.lane_pos - ego.lane_pos) < 0.7:
+                if best is None or o.s < best.s:
+                    best = o
+        if best is None and ego.route:
+            nxt = ego.route[0]
+            for o in traffic.npcs:
+                if o.edge is nxt and abs(o.lane_pos - min(ego.lane, nxt.lanes - 1)) < 0.7:
+                    if best is None or o.s < best.s:
+                        best = o
+        return best
+
+    def _car(self, draw, cam, veh, x, y, h, is_lead, dist, pal):
+        ch, sh = math.cos(h), math.sin(h)
+        hl, hw = CAR_LENGTH / 2, CAR_WIDTH / 2
+        corners = [(x + ch * fx - sh * fy, y + sh * fx + ch * fy)
+                   for fx, fy in ((hl, -hw), (hl, hw), (-hl, hw), (-hl, -hw))]
+        is_ego = veh is self._ego
+        base = EGO if is_ego else veh.color
+        light = max(pal["light"], 0.55)
+        faces = []
+        for i in range(4):
+            (ax, ay), (bx, by) = corners[i], corners[(i + 1) % 4]
+            nx, ny = by - ay, -(bx - ax)
+            mx, my = (ax + bx) / 2, (ay + by) / 2
+            if nx * (cam.x - mx) + ny * (cam.y - my) <= 0:
+                continue
+            norm = math.hypot(nx, ny) or 1.0
+            lam = max(0.0, (nx * SUN[0] + ny * SUN[1]) / norm)
+            faces.append((math.hypot(mx - cam.x, my - cam.y), i, ax, ay, bx, by, lam))
+        faces.sort(key=lambda f: -f[0])
+        braking = getattr(veh, "accel", 0.0) < -0.8 or veh.v < 0.3
+        for _fd, i, ax, ay, bx, by, lam in faces:
+            color = tuple(int(c * (0.55 + 0.45 * lam) * light) for c in base)
+            poly = clip_project([cam.to_cam(ax, ay, 0.15), cam.to_cam(bx, by, 0.15),
+                                 cam.to_cam(bx, by, CAR_HEIGHT), cam.to_cam(ax, ay, CAR_HEIGHT)])
+            if len(poly) >= 3:
+                draw.polygon(poly, fill=self._fog(color, dist, pal), outline=LEAD if is_lead else None)
+            if i == 2:
+                self._tail_lights(draw, cam, ax, ay, bx, by, braking or pal["windows"], braking)
+        top = clip_project([cam.to_cam(px, py, CAR_HEIGHT) for px, py in corners])
+        if len(top) >= 3:
+            roof = tuple(int(c * 0.85 * light) for c in base)
+            draw.polygon(top, fill=self._fog(roof, dist, pal), outline=LEAD if is_lead else None)
+
+    def _tail_lights(self, draw, cam, ax, ay, bx, by, on, bright):
+        if not on:
+            return
+        color = (255, 30, 20) if bright else (150, 10, 10)
+        for f in (0.15, 0.85):
+            px, py = ax + (bx - ax) * f, ay + (by - ay) * f
+            r, d, v = cam.to_cam(px, py, 0.9)
+            if d > NEAR:
+                draw.point((CENTER_X + FOCAL * r / d, CENTER_Y - FOCAL * v / d), fill=color)
+
+    def _signal(self, draw, cam, node, traffic, dist):
+        heading = cam.heading
+        state = self.world.signal_state(node, heading, traffic.t)
+        pole = cam.to_cam(node.x, node.y, 0.0)
+        head = cam.to_cam(node.x, node.y, 5.5)
+        seg = _clip_segment(pole, head)
+        if not seg:
+            return
+        draw.line(seg, fill=(70, 70, 70))
+        (hx, hy) = seg[1]
+        color = SIGNAL_RGB[state]
+        if dist < 45:
+            draw.rectangle([hx - 1, hy - 1, hx, hy], fill=color)
+        else:
+            draw.point((hx, hy), fill=color)
+
+    # --- HUD and overview ---
+
+    def _hud(self, image, draw, traffic):
+        ego = traffic.ego
+        draw.rectangle([0, 0, WIDTH - 1, 6], fill=HUD_BG)
+        mph = str(int(round(ego.v / 0.44704)))
+        waiting = ego.reason in ("RED", "YELLOW") and ego.v < 6
+        speed_color = SIGNAL_RGB["red" if ego.reason == "RED" else "yellow"] if waiting else HUD_TEXT
+        x = 1 + _tiny(image, mph, 1, 1, speed_color) + 1
+        dest = traffic.destination or "CRUISE"
+        if traffic.t - traffic.arrived_at < 3.0:
+            dest, color = "ARRIVED", SIGNAL_RGB["green"]
+        else:
+            color = PATH
+        if x + _tiny_width("MPH") + 3 + _tiny_width(dest) <= WIDTH - 1:
+            x += _tiny(image, "MPH", x, 1, HUD_DIM) + 1
+        while dest and x + 2 + _tiny_width(dest) > WIDTH - 1:
+            dest = dest[:-1]
+        _tiny(image, dest.strip(), WIDTH - 1 - _tiny_width(dest.strip()), 1, color)
+        draw.rectangle([0, HEIGHT - 7, WIDTH - 1, HEIGHT - 1], fill=HUD_BG)
+        name = CREDIT if int(traffic.t) % 30 >= 27 else (ego.edge.name or ("RAMP" if ego.edge.cls.endswith("_link") else ""))
+        name = name[:16]
+        _tiny(image, name, max(0, (WIDTH - _tiny_width(name)) // 2), HEIGHT - 6, HUD_TEXT if name != CREDIT else HUD_DIM)
+
+    def overview(self, traffic, hour=12.0):
+        """Top-down map of the planned trip with the route in blue."""
+        pal = palette(hour)
+        ego = traffic.ego
+        ex, ey, _ = ego.pose()
+        pts = [(ex, ey)] + [(e.b.x, e.b.y) for e in ego.route]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+        span = max(max(xs) - min(xs), max(ys) - min(ys), 300.0) * 1.25
+        scale = (WIDTH - 4) / span
+
+        def px(x, y):
+            return (WIDTH / 2 + (x - cx) * scale, HEIGHT / 2 + 2 - (y - cy) * scale)
+
+        image = Image.new("RGB", (WIDTH, HEIGHT), pal["ground"])
+        draw = ImageDraw.Draw(image)
+        world = self.world
+        for kind in ("water", "island", "park"):
+            polys = {"water": world.water, "island": world.islands, "park": world.parks}[kind]
+            for ring in polys:
+                draw.polygon([px(*p) for p in ring], fill=pal[kind])
+        dim = _mix(pal["mark"], pal["ground"], 0.5)
+        for road_pts, _w, _tw, cls in world.roads:
+            color = pal["mark"] if cls in ("motorway", "trunk", "primary") else dim
+            draw.line([px(*p) for p in road_pts], fill=color)
+        route = [(ex, ey)]
+        for e in ego.route:
+            route.extend(e.pts[1:])
+        draw.line([px(*p) for p in route], fill=PATH, width=2)
+        gx, gy = px(*route[-1])
+        draw.rectangle([gx - 1, gy - 1, gx + 1, gy + 1], fill=SIGNAL_RGB["green"])
+        sx, sy = px(ex, ey)
+        draw.rectangle([sx - 1, sy - 1, sx + 1, sy + 1], fill=EGO)
+        draw.rectangle([0, 0, WIDTH - 1, 6], fill=HUD_BG)
+        dest = (traffic.destination or "CRUISE")[:16]
+        _tiny(image, dest, max(0, (WIDTH - _tiny_width(dest)) // 2), 1, PATH)
+        draw.rectangle([0, HEIGHT - 7, WIDTH - 1, HEIGHT - 1], fill=HUD_BG)
+        _tiny(image, CREDIT, (WIDTH - _tiny_width(CREDIT)) // 2, HEIGHT - 6, HUD_DIM)
+        return image

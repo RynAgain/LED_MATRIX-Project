@@ -212,6 +212,7 @@ _DEMO_LABELS = {
     "time_display": "CLOCK",
     "living_world": "WORLD",
     "ring_world": "RINGWORLD",
+    "austin_drive": "AUSTIN FSD",
     "moon_tracker": "MOON",
     "game_of_life": "LIFE",
     "matrix_rain": "MATRIX",
