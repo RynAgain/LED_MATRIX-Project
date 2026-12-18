@@ -829,9 +829,30 @@ def main():
     # WiFi and config loading happen after, so the user sees something right away.
     matrix = init_matrix()
 
+    # Construct ONE shared Controller (pygame has a single global event queue,
+    # so there must be exactly one owner; see src/input/controller.py). It is
+    # built before the boot screen so a button press can skip it and the
+    # status line can report the pad. The constructor degrades gracefully when
+    # no gamepad / no display is present (keyboard fallback in the simulator,
+    # no-op on a truly headless Pi), so this never crashes the boot path.
+    from src.input import Controller
+
+    try:
+        controller = Controller()
+        if controller.is_connected():
+            logger.info("Gamepad connected")
+        else:
+            logger.info(
+                "No gamepad connected; running with keyboard fallback / "
+                "demo-only idle until one is plugged in"
+            )
+    except Exception as e:  # noqa: BLE001 - never let input init break boot
+        logger.warning("Controller init failed (%s); continuing without input", e)
+        controller = None
+
     try:
         from src.display.boot_screen import show as show_boot_screen
-        show_boot_screen(matrix)
+        show_boot_screen(matrix, controller=controller)
     except Exception as e:
         logger.warning("Boot screen failed (non-fatal): %s", e)
 
@@ -862,27 +883,8 @@ def main():
     # animates on the matrix. If no internet, this gracefully skips.
     _precache_videos(matrix, enabled_features)
 
-    # --- Controller + state machine ------------------------------------------
-    # Construct ONE shared Controller (pygame has a single global event queue,
-    # so there must be exactly one owner; see src/input/controller.py). The
-    # constructor degrades gracefully when no gamepad / no display is present
-    # (keyboard fallback in the simulator, no-op on a truly headless Pi), so
-    # this never crashes the boot path.
-    from src.input import Controller
+    # --- State machine -------------------------------------------------------
     from src.app_state import AppStateMachine
-
-    try:
-        controller = Controller()
-        if controller.is_connected():
-            logger.info("Gamepad connected")
-        else:
-            logger.info(
-                "No gamepad connected; running with keyboard fallback / "
-                "demo-only idle until one is plugged in"
-            )
-    except Exception as e:  # noqa: BLE001 - never let input init break boot
-        logger.warning("Controller init failed (%s); continuing without input", e)
-        controller = None
 
     if controller is not None:
         # Delegate the whole run loop to the state machine. It owns the matrix,
