@@ -22,8 +22,9 @@ from src.display.austin_drive import sim as sim_mod
 from src.display.austin_drive import world as world_mod
 from src.display.austin_drive.render import Camera, Renderer, clip_project, palette
 from src.display.austin_drive.sim import CAR_LENGTH, MIN_GAP, STOP_BACK, Traffic, Vehicle, idm, turn_lane, turn_speed
-from src.display.austin_drive.world import (CYCLE, GREEN, HALF, LANE_WIDTH, YELLOW, Grid, World,
-                                            angle_diff, short_name)
+from src.display.austin_drive.world import (ALL_RED, CYCLE, LANE_WIDTH, LPI, TURN_LEFT, TURN_RIGHT,
+                                            TURN_THROUGH, YELLOW, Grid, World, angle_diff, short_name,
+                                            traffic_level)
 from src.simulator.matrix import RGBMatrix
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -126,16 +127,83 @@ class TestWorld:
 
     def test_signal_cycles_and_cross_traffic_is_opposite(self, block):
         node = block.nodes[1]
-        states = [block.signal_state(node, 0.0, t) for t in range(int(CYCLE))]
+        ctrl = block.controllers[node.controller]
+        states = [block.signal_state(node, 0.0, t / 4) for t in range(int(CYCLE * 4))]
         assert {"green", "yellow", "red"} == set(states)
-        assert states.count("green") == pytest.approx(GREEN, abs=1)
-        for t in range(int(CYCLE)):
-            ew = block.signal_state(node, 0.0, t + 0.25)
-            ns = block.signal_state(node, math.pi / 2, t + 0.25)
-            assert not (ew == "green" and ns == "green")
+        greens = [ctrl.window(g)[1] for g in (0, 1)]
+        assert states.count("green") / 4 == pytest.approx(greens[0], abs=0.5)
+        assert sum(greens) + 2 * (YELLOW + ALL_RED) == pytest.approx(CYCLE)
+        for t in range(int(CYCLE * 4)):
+            ew = block.signal_state(node, 0.0, t / 4)
+            ns = block.signal_state(node, math.pi / 2, t / 4)
+            assert not (ew != "red" and ns != "red")
         assert block.signal_state(node, 0.0, 3.0) == block.signal_state(node, math.pi, 3.0)
         assert block.signal_state(block.nodes[0], 0.0, 1.0) == "green"
-        assert HALF * 2 == CYCLE and YELLOW > 0
+
+    def test_busier_approach_gets_the_longer_green(self):
+        data = block_data()
+        data["edges"][0][3] = data["edges"][0][4] = 3
+        data["edges"][1][3] = data["edges"][1][4] = 3
+        w = World(data)
+        ctrl = w.controllers[w.nodes[1].controller]
+        east_west = ctrl.group(0.0)
+        assert ctrl.window(east_west)[1] > ctrl.window(1 - east_west)[1]
+
+    def test_leading_pedestrian_interval_and_walk_phase(self, block):
+        ctrl = block.controllers[0]
+        ctrl.lpi = True
+        ctrl.green_at(0, 100.0)
+        assert ctrl.state(0, 100.0 - 0.5) == "red" and ctrl.state(0, 100.0 + 0.5) == "green"
+        assert ctrl.walk(1, 100.0 - LPI + 0.5)
+        assert ctrl.state(1, 100.0 - LPI + 0.5) == "red"
+        assert not ctrl.walk(0, 100.0 + 1.0)
+
+    def test_green_wave_times_signals_for_arrival(self, block):
+        path = [edge_between(block, 0, 1), edge_between(block, 1, 2)]
+        block.green_wave(path, 50.0, 10.0)
+        assert block.signal_state(block.nodes[1], 0.0, 50.0 + 200 / 10.0) == "green"
+        before = block.controllers[0].offset
+        block.green_wave(path, 80.0, 10.0, skip_near=(190.0, 0.0))
+        assert block.controllers[0].offset == before
+
+    def test_turn_lanes_bus_lanes_and_furniture_load(self):
+        data = block_data(lanes=2)
+        data["edge_extra"] = [[0, "", "", "", ""] for _ in data["edges"]]
+        data["edge_extra"][0] = [5, "13", "26", "01", ""]
+        data["crossings"] = [[100 * 2, 0, 2, 0], [199 * 2, 0, 1, 0], [100 * 2, 60 * 2, 2, 0]]
+        data["lamps"] = [10, 10]
+        data["trees"] = [20, 20, 30, 30]
+        data["bus_stops"] = [40, 0]
+        w = World(data)
+        e = edge_between(w, 0, 1)
+        assert e.turns == (1, 3) and e.allows(0, TURN_LEFT) and not e.allows(0, TURN_THROUGH)
+        assert e.twin.turns == (2, 6) and e.twin.allows(1, TURN_RIGHT)
+        assert e.bus == (1,) and e.general_lanes() == [0] and e.twin.bus == ()
+        assert e.flags == 5 and edge_between(w, 1, 2).turns is None
+        assert len(w.crosswalks) == 2
+        signalled = [c for c in w.crosswalks if c.kind == 1]
+        assert signalled[0].controller is w.controllers[w.nodes[1].controller]
+        assert len(w.lamps) == 1 and len(w.trees) == 2 and len(w.bus_stops) == 1
+
+    def test_city_records_tag_signals_and_add_beacons(self):
+        data = block_data()
+        data["city_signals"] = [[200 * 2, 2, 0, 1, 0], [100 * 2 + 4, 100 * 2, 0, 0, 1]]
+        data["zones"] = ["Downtown"]
+        data["nodes"].append([100 * 2, 100 * 2, 0])
+        data["edges"][4] = [4, 6, 0, 1, 1, 30, 1, []]
+        data["edges"].append([6, 5, 0, 1, 1, 30, 1, []])
+        w = World(data)
+        ctrl = w.controllers[w.nodes[1].controller]
+        assert ctrl.zone == "Downtown" and ctrl.lpi and not ctrl.phb
+        beacon = w.controllers[w.nodes[6].controller]
+        assert beacon.phb and w.nodes[6].beacon
+        states = {beacon.state(0, t) for t in range(int(world_mod.PHB_PERIOD))}
+        assert states == {"green", "yellow", "red"}
+
+    def test_traffic_level_follows_the_radar_profile(self, austin):
+        assert traffic_level(austin, 17) > traffic_level(austin, 12) > traffic_level(austin, 3)
+        assert traffic_level(austin, 1, weekend=True) > traffic_level(austin, 1)
+        assert traffic_level(World(block_data()), 8) == pytest.approx(0.7)
 
     def test_route_reaches_goal_without_u_turns(self, block):
         start = edge_between(block, 0, 1)
@@ -175,6 +243,14 @@ class TestWorld:
         data["nodes"][4][0] = 2 * 205
         w = World(data)
         assert w.nodes[1].controller == w.nodes[4].controller
+
+    def test_shipped_map_has_real_lanes_crossings_and_city_signals(self, austin):
+        assert sum(e.turns is not None for e in austin.edges) > 150
+        assert sum(bool(e.bus) for e in austin.edges) > 20
+        assert len(austin.crosswalks) > 500 and len(austin.lamps) > 200 and len(austin.trees) > 1000
+        assert len(austin.bus_stops) > 50
+        assert sum(c.zone == "Downtown" for c in austin.controllers) > 100
+        assert sum(c.lpi for c in austin.controllers) > 80 and any(c.phb for c in austin.controllers)
 
     def test_shipped_map_loads_and_every_landmark_is_reachable(self, austin):
         assert "OpenStreetMap" in austin.attribution
@@ -573,6 +649,56 @@ class TestBuilder:
         assert len(data["water"]) == 1
         world = World(json.loads(json.dumps(data)))
         assert world.route(world.edges[0], world.edges[-1].b) is not None
+
+    def test_lane_tags(self):
+        assert builder.parse_turns("left|through;right|", 3) == "162"
+        assert builder.parse_turns("left|through", 3) == "" and builder.parse_turns(None, 2) == ""
+        assert builder.parse_bus({"lanes:bus:forward": "1"}, ":forward", 3) == "001"
+        assert builder.parse_bus({"bus:lanes": "designated|no"}, "", 2) == "10"
+        assert builder.parse_bus({"lanes:bus": "2"}, "", 2) == ""
+        assert builder.edge_flags({"sidewalk": "separate", "lit": "yes", "cycleway:right": "lane"}) == 7
+        assert builder.edge_flags({"sidewalk": "no"}) == 0
+
+    def test_crossing_kinds(self):
+        assert builder.crossing_kind({"highway": "crossing", "crossing": "traffic_signals"}) == 1
+        assert builder.crossing_kind({"highway": "crossing", "crossing:markings": "zebra"}) == 2
+        assert builder.crossing_kind({"highway": "crossing", "crossing": "unmarked"}) == 0
+        assert builder.crossing_kind({"highway": "stop"}) == 0
+
+    def test_city_open_data(self):
+        rows = [{"hour": "8", "day_of_week": "2", "v": "100", "n": "4"},
+                {"hour": "8", "day_of_week": "6", "v": "50", "n": "2"},
+                {"hour": "3", "day_of_week": "3", "v": "10", "n": "4"}]
+        prof = builder.traffic_profile(rows)
+        assert prof["weekday"][8] == 1.0 and prof["weekend"][8] == 0.5 and prof["weekday"][3] == 0.1
+        signals = [{"signal_status": "TURNED_ON", "location": {"coordinates": [-97.7404, 30.2747]},
+                    "corridor_retiming_zone": "Downtown", "leading_pedestrian_interval": "True",
+                    "signal_type": "TRAFFIC"},
+                   {"signal_status": "REMOVED_PERMANENTLY", "location": {"coordinates": [-97.74, 30.27]}},
+                   {"signal_status": "TURNED_ON", "location": {"coordinates": [-97.7404, 30.2747]},
+                    "signal_type": "PHB"}]
+        out = builder.city_extras(signals, rows, builder.Projection(*builder.ORIGIN))
+        assert out["city_signals"] == [[0, 0, 0, 1, 0], [0, 0, 1, 0, 1]]
+        assert out["zones"] == ["Downtown", ""] and out["traffic_profile"] == prof
+
+    def test_build_keeps_street_furniture(self, tmp_path):
+        osm = OSM.replace('<node id="41" lat="30.2735" lon="-97.7450"/>', """<node id="41" lat="30.2735" lon="-97.7450"/>
+ <node id="50" lat="30.2700" lon="-97.7435"><tag k="highway" v="crossing"/><tag k="crossing" v="marked"/></node>
+ <node id="51" lat="30.2701" lon="-97.7430"><tag k="highway" v="street_lamp"/></node>
+ <node id="52" lat="30.2702" lon="-97.7430"><tag k="natural" v="tree"/></node>
+ <node id="53" lat="30.2702" lon="-97.7425"><tag k="highway" v="bus_stop"/></node>""").replace(
+            '<nd ref="1"/><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/>',
+            '<nd ref="1"/><nd ref="50"/><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/><tag k="turn:lanes:forward" v="left|through"/>')
+        path = tmp_path / "t.osm"
+        path.write_text(osm)
+        data = builder.build([str(path)], builder.DEFAULT_BOUNDS)
+        assert len(data["crossings"]) == 1 and data["crossings"][0][2] == 2 and data["crossings"][0][3] == 0
+        assert len(data["lamps"]) == len(data["trees"]) == len(data["bus_stops"]) == 2
+        assert len(data["edge_extra"]) == len(data["edges"])
+        assert any(x[1] == "12" for x in data["edge_extra"])
+        assert "city_signals" not in data
+        w = World(json.loads(json.dumps(data)))
+        assert len(w.crosswalks) == 1 and any(e.turns == (1, 2) for e in w.edges)
 
     def test_shipped_data_is_compact(self):
         path = world_mod.DATA_PATH

@@ -2,6 +2,7 @@
 
 Coordinates are metres: x east, y north, origin at the Texas State Capitol.
 Map data (c) OpenStreetMap contributors, ODbL 1.0 (see scripts/build_austin_map.py).
+Signal inventory and traffic counts: City of Austin Open Data.
 """
 
 import gzip
@@ -19,6 +20,26 @@ LEFT_TURN_COST = 8.0
 RIGHT_TURN_COST = 3.0
 SIGNAL_COST = 6.0
 SIGNAL_CLUSTER = 32.0
+CITY_MATCH = 45.0
+BEACON_SNAP = 12.0
+CROSSING_SNAP = 6.0
+TURN_LEFT, TURN_THROUGH, TURN_RIGHT = 1, 2, 4
+EDGE_SIDEWALK, EDGE_LIT, EDGE_CYCLE = 1, 2, 4
+
+# Timing model. "Lights turn green in succession about every 7 or 8 seconds
+# downtown" with a "25 second time window" (City of Austin, Traffic
+# Synchronization in Austin, 2004); downtown blocks are ~108 m apart, so the
+# green wave travels at about 108 / 7.5 m/s. The cycle length and splits are
+# modelled, not published per signal.
+CYCLE = 60.0
+YELLOW = 3.5
+ALL_RED = 1.0
+MIN_GREEN = 14.0
+LPI = 4.0
+PROGRESSION_SPEED = 108.0 / 7.5
+PHB_PERIOD = 80.0
+PHB_YELLOW, PHB_RED = 4.0, 16.0
+CLASS_WEIGHT = {"motorway": 1.6, "trunk": 1.5, "primary": 1.3, "secondary": 1.15, "tertiary": 1.0}
 
 _ABBREVIATIONS = [
     (" AVENUE", " AVE"), (" STREET", " ST"), (" BOULEVARD", " BLVD"), (" DRIVE", " DR"),
@@ -42,7 +63,7 @@ def angle_diff(a, b):
 
 
 class Node:
-    __slots__ = ("id", "x", "y", "signal", "stop", "outs", "ins", "controller")
+    __slots__ = ("id", "x", "y", "signal", "stop", "outs", "ins", "controller", "beacon")
 
     def __init__(self, nid, x, y, flag):
         self.id, self.x, self.y = nid, x, y
@@ -50,13 +71,14 @@ class Node:
         self.stop = flag == 2
         self.outs, self.ins = [], []
         self.controller = None
+        self.beacon = False
 
 
 class Edge:
     """One travel direction of a road between two graph nodes."""
 
     __slots__ = ("id", "a", "b", "pts", "cum", "length", "lanes", "speed", "name", "cls",
-                 "two_way", "twin", "start_heading", "end_heading")
+                 "two_way", "twin", "start_heading", "end_heading", "turns", "bus", "flags")
 
     def __init__(self, eid, a, b, pts, lanes, speed, name, cls, two_way):
         self.id, self.a, self.b = eid, a, b
@@ -68,8 +90,22 @@ class Edge:
         self.lanes, self.speed, self.name, self.cls = lanes, speed, name, cls
         self.two_way = two_way
         self.twin = None
+        self.turns = None
+        self.bus = ()
+        self.flags = EDGE_SIDEWALK
         self.start_heading = math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0])
         self.end_heading = math.atan2(pts[-1][1] - pts[-2][1], pts[-1][0] - pts[-2][0])
+
+    def allows(self, lane, turn):
+        """Whether *lane* may make *turn* (TURN_LEFT/THROUGH/RIGHT) per OSM turn:lanes."""
+        if self.turns is None:
+            return True
+        return bool(self.turns[max(0, min(self.lanes - 1, int(lane)))] & turn)
+
+    def general_lanes(self):
+        """Lanes open to cars (bus lanes excluded unless every lane is one)."""
+        lanes = [k for k in range(self.lanes) if k not in self.bus]
+        return lanes or list(range(self.lanes))
 
     def lane_offset(self, lane):
         """Metres to the right of the centreline for *lane* (0 = leftmost)."""
@@ -127,6 +163,75 @@ class Grid:
         return out
 
 
+class Controller:
+    """One signalised intersection: a fixed-time two-phase plan, or a pedestrian hybrid beacon."""
+
+    __slots__ = ("id", "axis", "members", "cycle", "split", "offset", "lpi", "phb", "zone", "x", "y")
+
+    def __init__(self, cid, axis, members):
+        self.id, self.axis, self.members = cid, axis, members
+        self.x = sum(n.x for n in members) / len(members)
+        self.y = sum(n.y for n in members) / len(members)
+        self.cycle, self.offset = CYCLE, 0.0
+        self.split = (CYCLE - 2 * (YELLOW + ALL_RED)) / 2
+        self.lpi, self.phb, self.zone = False, False, ""
+
+    def group(self, heading):
+        d = abs(angle_diff(heading % math.pi, self.axis))
+        return 0 if min(d, math.pi - d) < math.pi / 4 else 1
+
+    def window(self, group):
+        """(start, green) of *group* within the cycle."""
+        if group == 0:
+            return 0.0, self.split
+        start = self.split + YELLOW + ALL_RED
+        return start, self.cycle - start - YELLOW - ALL_RED
+
+    def state(self, group, t):
+        if self.phb:
+            local = (t + self.offset) % PHB_PERIOD
+            if local < PHB_YELLOW:
+                return "yellow"
+            return "red" if local < PHB_YELLOW + PHB_RED else "green"
+        start, green = self.window(group)
+        local = (t + self.offset - start) % self.cycle
+        if local < self.lead():
+            return "red"
+        if local < green:
+            return "green"
+        return "yellow" if local < green + YELLOW else "red"
+
+    def lead(self):
+        """Leading pedestrian interval: walkers start before the parallel cars get green."""
+        return LPI if self.lpi else 0.0
+
+    def walk(self, road_group, t):
+        """Whether people may cross roads of *road_group* (they walk with the other phase)."""
+        if self.phb:
+            local = (t + self.offset) % PHB_PERIOD
+            return PHB_YELLOW + 1.0 <= local < PHB_YELLOW + PHB_RED - 4.0
+        start, green = self.window(1 - road_group)
+        local = (t + self.offset - start) % self.cycle
+        return local < max(self.lead() + 5.0, green * 0.55)
+
+    def green_at(self, group, t):
+        """Shift the offset so *group* turns green at time *t*."""
+        if self.phb:
+            return
+        start, _green = self.window(group)
+        self.offset = (start + self.lead() - t) % self.cycle
+
+
+class Crosswalk:
+    """A real OSM crossing on a drivable road; people walk across *edge* at *s*."""
+
+    __slots__ = ("x", "y", "heading", "kind", "edge", "s", "width", "controller")
+
+    def __init__(self, x, y, heading, kind, edge, s, width, controller):
+        self.x, self.y, self.heading, self.kind = x, y, heading, kind
+        self.edge, self.s, self.width, self.controller = edge, s, width, controller
+
+
 def _ring(flat, q):
     return [(flat[i] / q, flat[i + 1] / q) for i in range(0, len(flat), 2)]
 
@@ -163,7 +268,8 @@ class World:
         self.nodes = [Node(i, x / q, y / q, flag) for i, (x, y, flag) in enumerate(data["nodes"])]
         self.edges = []
         self.roads = []
-        for a, b, cls, fwd, back, speed, name, mid in data["edges"]:
+        extras = data.get("edge_extra") or [None] * len(data["edges"])
+        for (a, b, cls, fwd, back, speed, name, mid), extra in zip(data["edges"], extras):
             pa, pb = self.nodes[a], self.nodes[b]
             pts = [(pa.x, pa.y)] + _ring(mid, q) + [(pb.x, pb.y)]
             pts = [p for i, p in enumerate(pts) if i == 0 or math.dist(p, pts[i - 1]) > 0.05]
@@ -171,10 +277,18 @@ class World:
                 continue
             two_way = back > 0
             fwd_edge = self._add_edge(a, b, pts, fwd, speed, names[name], classes[cls], two_way)
+            pair = [fwd_edge]
             if two_way:
                 back_edge = self._add_edge(b, a, pts[::-1], back, speed, names[name], classes[cls], True)
                 fwd_edge.twin, back_edge.twin = back_edge, fwd_edge
-            self.roads.append((pts, (fwd + back) * LANE_WIDTH + 1.0, two_way, classes[cls]))
+                pair.append(back_edge)
+            if extra:
+                for edge, turns, bus in zip(pair, extra[1:3], extra[3:5]):
+                    edge.flags = extra[0]
+                    if len(turns) == edge.lanes:
+                        edge.turns = tuple(int(c) for c in turns)
+                    edge.bus = tuple(k for k, c in enumerate(bus) if c == "1") if len(bus) == edge.lanes else ()
+            self.roads.append((pts, (fwd + back) * LANE_WIDTH + 1.0, two_way, classes[cls], fwd_edge))
         # OSM height and min_height are both measured from the ground.
         self.buildings = [Building(k, base, max(0.5, top - base), _ring(r, q), i)
                           for i, (k, base, top, r) in enumerate(data["buildings"])]
@@ -185,9 +299,18 @@ class World:
         for name, x, y in data["landmarks"]:
             node = self.nearest_node(x / q, y / q)
             self.landmarks.append((name, node))
-        self.max_speed = max(e.speed for e in self.edges)
+        self.lamps = _ring(data.get("lamps", []), q)
+        self.trees = _ring(data.get("trees", []), q)
+        self.bus_stops = _ring(data.get("bus_stops", []), q)
+        self.profile = data.get("traffic_profile")
+        self.max_speed = max(e.speed for e in self.edges) if self.edges else 1.0
+        city = data.get("city_signals", [])
+        self._add_beacons(city, q)
         self._cluster_signals()
         self._index()
+        self._match_city(city, data.get("zones", []), q)
+        self._time_signals()
+        self.crosswalks = self._crosswalks(data.get("crossings", []), q)
 
     def _add_edge(self, a, b, pts, lanes, speed_mph, name, cls, two_way):
         edge = Edge(len(self.edges), self.nodes[a], self.nodes[b], pts, max(1, lanes),
@@ -219,7 +342,66 @@ class World:
                     break
                 if axis is not None:
                     break
-            self.controllers.append((axis or 0.0, members))
+            self.controllers.append(Controller(len(self.controllers), axis or 0.0, members))
+
+    def _add_beacons(self, rows, q):
+        """OSM maps pedestrian hybrid beacons as plain crossings; the City inventory knows them."""
+        for x, y, _zone, _lpi, phb in rows:
+            if not phb or not self.nodes:
+                continue
+            node = self.nearest_node(x / q, y / q)
+            if not node.signal and math.dist((node.x, node.y), (x / q, y / q)) < BEACON_SNAP:
+                node.signal = node.beacon = True
+                node.stop = False
+
+    def _match_city(self, rows, zones, q):
+        """Tag controllers with the City of Austin record for the same intersection."""
+        for x, y, zone, lpi, phb in rows:
+            x, y = x / q, y / q
+            best = min(self.controllers, key=lambda c: (c.x - x) ** 2 + (c.y - y) ** 2, default=None)
+            if best is not None and math.dist((best.x, best.y), (x, y)) < CITY_MATCH:
+                best.zone = zones[zone] if zone < len(zones) else ""
+                best.lpi = bool(lpi) and not phb
+        for c in self.controllers:
+            c.phb = any(n.beacon for n in c.members)
+
+    def _time_signals(self):
+        """Busier approaches get the longer green; offsets form a green wave along each axis."""
+        for c in self.controllers:
+            weight = [0.0, 0.0]
+            for n in c.members:
+                for e in n.ins:
+                    if e.a.controller == c.id:
+                        continue
+                    g = c.group(e.end_heading)
+                    weight[g] = max(weight[g], e.lanes * CLASS_WEIGHT.get(e.cls.replace("_link", ""), 0.8))
+            green = c.cycle - 2 * (YELLOW + ALL_RED)
+            share = weight[0] / (weight[0] + weight[1]) if weight[0] + weight[1] else 0.5
+            c.split = min(green - MIN_GREEN, max(MIN_GREEN, green * share))
+            along = c.x * math.cos(c.axis) + c.y * math.sin(c.axis)
+            c.offset = (-along / PROGRESSION_SPEED) % c.cycle
+            if c.phb:
+                c.offset = (c.id * 37.0) % PHB_PERIOD
+
+    def _crosswalks(self, rows, q):
+        out = []
+        for x, y, kind, deg in rows:
+            x, y = x / q, y / q
+            best = None
+            for e in self.edge_grid.query(x, y, CROSSING_SNAP):
+                if e.two_way and e.twin is not None and e.id > e.twin.id:
+                    continue
+                s, d = _project(e, x, y)
+                if d < CROSSING_SNAP and (best is None or d < best[2]):
+                    best = (e, s, d)
+            if best is None:
+                continue
+            e, s, _d = best
+            width = (e.lanes + (e.twin.lanes if e.twin is not None else 0)) * LANE_WIDTH + 1.0
+            near = [n for n in self.signal_grid.query(x, y, SIGNAL_CLUSTER) if math.dist((n.x, n.y), (x, y)) < SIGNAL_CLUSTER]
+            ctrl = self.controllers[near[0].controller] if kind == 1 and near else None
+            out.append(Crosswalk(x, y, e.sample(s)[2], kind, e, s, width, ctrl))
+        return out
 
     def _index(self):
         self.building_grid = Grid()
@@ -231,7 +413,7 @@ class World:
                 self.ground_grid.add((kind, ring), *_bbox(ring))
         self.road_grid = Grid()
         self.road_quads = []
-        for pts, width, two_way, cls in self.roads:
+        for pts, width, two_way, cls, _edge in self.roads:
             left = _offset_polyline(pts, -width / 2)
             right = _offset_polyline(pts, width / 2)
             for i in range(len(pts) - 1):
@@ -256,18 +438,26 @@ class World:
         """'green', 'yellow' or 'red' for traffic approaching *node* on *heading*."""
         if node.controller is None:
             return "green"
-        axis, _members = self.controllers[node.controller]
-        d = abs(angle_diff(heading % math.pi, axis))
-        group = 0 if min(d, math.pi - d) < math.pi / 4 else 1
-        offset = (node.controller * 7.31) % CYCLE
-        phase = (t + offset) % CYCLE
-        start = group * HALF
-        local = (phase - start) % CYCLE
-        if local < GREEN:
-            return "green"
-        if local < GREEN + YELLOW:
-            return "yellow"
-        return "red"
+        c = self.controllers[node.controller]
+        return c.state(c.group(heading), t)
+
+    def green_wave(self, path, t, speed, skip_near=None, keep=150.0):
+        """Retime controllers along *path* so a car at *speed* meets green (a coordinated corridor).
+
+        Controllers within *keep* metres of *skip_near* keep their timing so no visible light jumps.
+        """
+        dist = 0.0
+        seen = set()
+        for e in path:
+            dist += e.length
+            node = e.b
+            if node.controller is None or node.controller in seen or e.a.controller == node.controller:
+                continue
+            seen.add(node.controller)
+            c = self.controllers[node.controller]
+            if skip_near is not None and math.dist((c.x, c.y), skip_near) < keep:
+                continue
+            c.green_at(c.group(e.end_heading), t + dist / speed - 2.0)
 
     def turn_cost(self, inc, out):
         d = angle_diff(out.start_heading, inc.end_heading)
@@ -278,6 +468,8 @@ class World:
             cost += RIGHT_TURN_COST
         if out.a.signal:
             cost += SIGNAL_COST * 0.5
+        if out.bus and len(out.bus) == out.lanes:
+            cost += SIGNAL_COST
         return cost
 
     def successors(self, edge):
@@ -312,9 +504,29 @@ class World:
         return None
 
 
-GREEN, YELLOW, ALL_RED = 12.0, 3.0, 1.0
-HALF = GREEN + YELLOW + ALL_RED
-CYCLE = 2 * HALF
+def _project(edge, x, y):
+    """(s, distance) of the closest point on *edge* to (x, y)."""
+    best = (0.0, math.inf)
+    for i in range(len(edge.pts) - 1):
+        (ax, ay), (bx, by) = edge.pts[i], edge.pts[i + 1]
+        dx, dy = bx - ax, by - ay
+        seg = dx * dx + dy * dy
+        u = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / seg)) if seg else 0.0
+        d = math.hypot(ax + dx * u - x, ay + dy * u - y)
+        if d < best[1]:
+            best = (edge.cum[i] + u * math.sqrt(seg), d)
+    return best
+
+
+def traffic_level(world, hour, weekend=False):
+    """0-1 traffic volume for *hour* from the City radar counts (flat 0.7 without data)."""
+    profile = world.profile
+    if not profile:
+        return 0.7
+    values = profile["weekend" if weekend else "weekday"]
+    h0 = int(hour) % 24
+    k = hour - int(hour)
+    return values[h0] + (values[(h0 + 1) % 24] - values[h0]) * k
 
 
 @lru_cache(maxsize=2)
