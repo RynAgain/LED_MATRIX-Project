@@ -15,13 +15,14 @@ later is a one-line change there.
 
 Menu hierarchy (§4.2)::
 
-    Main Menu
+    Main Menu (3x2 icon grid; B or START resumes the carousel)
       ├── Games      -> Games submenu
-      ├── Demos      -> Demos submenu (watch any feature as a demo)
+      ├── Demos      -> Demo categories (Clocks, Data, Media, Scenes,
+      │                 Game demos, Seasonal, All A-Z)
       ├── Lock Demo  -> Lock submenu (pin one demo for a chosen time)
       ├── Carousel   -> Carousel config screen (toggle demos on/off)
-      ├── Settings   -> Settings screen (handled inline by the engine)
-      └── Resume     -> back to the demo carousel (IDLE)
+      ├── Settings   -> Settings submenu (General, Controls, Update)
+      └── About      -> version + controller status
 
     Lock Demo submenu
       ├── Fire       -> duration menu (5 MIN ... 8 HOURS) -> launch_locked
@@ -34,7 +35,7 @@ Menu hierarchy (§4.2)::
       ├── Pong       -> launch_game("pong")
       └── Back       -> pop to Main Menu
 
-    Demos submenu
+    Demos > All A-Z (each category lists its subset the same way)
       ├── Fire       -> launch_demo("fire")
       ├── Plasma     -> launch_demo("plasma")
       ├── ...        -> (all features from the registry)
@@ -55,6 +56,7 @@ from typing import List, Optional
 MENU_MAIN = "main"
 MENU_GAMES = "games"
 MENU_DEMOS = "demos"
+MENU_DEMOS_ALL = "demos_all"
 MENU_LOCK = "lock"
 MENU_LOCK_DURATION = "lock_duration"
 MENU_SETTINGS = "settings"
@@ -110,6 +112,7 @@ class MenuItem:
     action: ItemAction
     payload: Optional[str] = None
     enabled: bool = True
+    icon: Optional[str] = None
 
 
 @dataclass
@@ -119,6 +122,7 @@ class Menu:
     id: str
     title: str
     items: List[MenuItem] = field(default_factory=list)
+    layout: str = "list"
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +208,7 @@ def build_games_menu(playable=None) -> Menu:
     return Menu(MENU_GAMES, "GAMES", items)
 
 
-# Friendly labels for demo names whose 10-char truncation is unreadable.
+# Friendly labels for demos whose module name reads poorly as a label.
 _DEMO_LABELS = {
     "big_eye": "BIG EYE",
     "flight_radar": "AIR RADAR",
@@ -252,20 +256,109 @@ _DEMO_LABELS = {
 def build_demos_menu() -> Menu:
     """Build the **Demos** submenu from the feature registry.
 
-    Lists ALL known features (sorted alphabetically) as ``LAUNCH_DEMO`` items.
+    Lists ALL known features (sorted by label) as ``LAUNCH_DEMO`` items.
     Selecting one runs it in demo mode (no controller) for the configured
     duration, then returns to the menu.
     """
     from src.feature_registry import LAUNCHABLE_MODULES
 
     items: List[MenuItem] = []
-    for name in sorted(LAUNCHABLE_MODULES.keys()):
-        # Friendly label if we have one; otherwise truncate to fit the
-        # 64px display (~10 chars at 6px each).
-        label = _DEMO_LABELS.get(name, name.upper()[:10])
-        items.append(MenuItem(label, ItemAction.LAUNCH_DEMO, payload=name))
+    for name in _by_label(LAUNCHABLE_MODULES):
+        items.append(MenuItem(_demo_label(name), ItemAction.LAUNCH_DEMO, payload=name))
+    items.append(MenuItem("BACK", ItemAction.BACK))
+    return Menu(MENU_DEMOS_ALL, "ALL A-Z", items)
+
+
+def _demo_label(name: str) -> str:
+    return _DEMO_LABELS.get(name, name.replace("_", " ").upper())
+
+
+def _by_label(names) -> List[str]:
+    return sorted(names, key=lambda n: (_demo_label(n), n))
+
+
+# Demo categories, in menu order. Anything a category does not claim falls
+# into SCENES so a newly-registered feature is never unreachable.
+DEMO_CATEGORIES = [
+    ("clocks", "CLOCKS", [
+        "time_display", "binary_clock", "base6_clock", "hail_mary_clock",
+        "countdown", "month_calendar", "moon_tracker",
+    ]),
+    ("data", "DATA", [
+        "weather", "rain_radar", "flight_radar", "stock_ticker",
+        "sp500_heatmap", "bitcoin_price", "github_stats", "system_stats",
+    ]),
+    ("media", "MEDIA", [
+        "album_art", "slideshow", "video_player", "youtube_stream",
+        "text_scroller", "qr_code", "logo_wholefoods",
+    ]),
+    ("scenes", "SCENES", []),
+    ("game_demos", "GAME DEMOS", [
+        "billiards", "dungeon", "icy_tower", "maze_3d", "terrain_ball",
+        "tic_tac_toe", "zelda_woods",
+    ]),
+    ("seasonal", "SEASONAL", [
+        "cupid", "egg_hunt", "holiday", "pot_of_gold", "pumpkin",
+        "santa_sleigh", "skeleton", "snowman", "turkey",
+    ]),
+]
+_FALLBACK_CATEGORY = "scenes"
+
+
+def demo_category_members(playable=None) -> dict:
+    """Return ``{category_key: [feature names by label]}`` covering every
+    launchable feature exactly once; playable games join GAME DEMOS."""
+    from src.feature_registry import LAUNCHABLE_MODULES
+    if playable is None:
+        from src.app_state import PLAYABLE_GAMES as playable  # noqa: N811
+
+    claimed = {}
+    for key, _label, names in DEMO_CATEGORIES:
+        for name in names:
+            claimed.setdefault(name, key)
+    for name in playable:
+        claimed.setdefault(name, "game_demos")
+
+    members = {key: [] for key, _label, _names in DEMO_CATEGORIES}
+    for name in _by_label(LAUNCHABLE_MODULES):
+        members[claimed.get(name, _FALLBACK_CATEGORY)].append(name)
+    return members
+
+
+def _category_menu_id(key: str) -> str:
+    return "demos_" + key
+
+
+def build_demo_category_menus(playable=None) -> dict:
+    """Return ``{menu_id: Menu}`` for each non-empty demo category."""
+    members = demo_category_members(playable)
+    menus = {}
+    for key, label, _names in DEMO_CATEGORIES:
+        if not members[key]:
+            continue
+        items = [MenuItem(_demo_label(n), ItemAction.LAUNCH_DEMO, payload=n)
+                 for n in members[key]]
+        items.append(MenuItem("BACK", ItemAction.BACK))
+        menus[_category_menu_id(key)] = Menu(_category_menu_id(key), label, items)
+    return menus
+
+
+def build_demo_categories_menu(playable=None) -> Menu:
+    members = demo_category_members(playable)
+    items = [MenuItem(label, ItemAction.OPEN_SUBMENU, payload=_category_menu_id(key))
+             for key, label, _names in DEMO_CATEGORIES if members[key]]
+    items.append(MenuItem("ALL A-Z", ItemAction.OPEN_SUBMENU, payload=MENU_DEMOS_ALL))
     items.append(MenuItem("BACK", ItemAction.BACK))
     return Menu(MENU_DEMOS, "DEMOS", items)
+
+
+def build_settings_menu() -> Menu:
+    return Menu(MENU_SETTINGS, "SETTINGS", [
+        MenuItem("GENERAL", ItemAction.OPEN_SETTINGS),
+        MenuItem("CONTROLS", ItemAction.OPEN_CONTROLS),
+        MenuItem("UPDATE", ItemAction.FORCE_UPDATE),
+        MenuItem("BACK", ItemAction.BACK),
+    ])
 
 
 # Duration choices for the Lock Demo flow. Labels fit the 64px row width.
@@ -290,9 +383,8 @@ def build_lock_menu() -> Menu:
     from src.feature_registry import LAUNCHABLE_MODULES
 
     items: List[MenuItem] = []
-    for name in sorted(LAUNCHABLE_MODULES.keys()):
-        label = _DEMO_LABELS.get(name, name.upper()[:10])
-        items.append(MenuItem(label, ItemAction.PICK_LOCK_DEMO, payload=name))
+    for name in _by_label(LAUNCHABLE_MODULES):
+        items.append(MenuItem(_demo_label(name), ItemAction.PICK_LOCK_DEMO, payload=name))
     items.append(MenuItem("BACK", ItemAction.BACK))
     return Menu(MENU_LOCK, "LOCK DEMO", items)
 
@@ -316,23 +408,21 @@ def build_duration_menu(name: str, label: str) -> Menu:
 def build_main_menu() -> Menu:
     """Build the top-level **Main Menu**.
 
-    Order: GAMES / DEMOS / LOCK DEMO / CAROUSEL / CONTROLS / SETTINGS /
-    UPDATE / ABOUT / RESUME.
+    Six icons in reading order: GAMES / DEMOS / LOCK DEMO / CAROUSEL /
+    SETTINGS / ABOUT. Controls and Update live in the Settings submenu.
     """
     return Menu(
         MENU_MAIN,
         "MAIN MENU",
         [
-            MenuItem("GAMES", ItemAction.OPEN_SUBMENU, payload=MENU_GAMES),
-            MenuItem("DEMOS", ItemAction.OPEN_SUBMENU, payload=MENU_DEMOS),
-            MenuItem("LOCK DEMO", ItemAction.OPEN_SUBMENU, payload=MENU_LOCK),
-            MenuItem("CAROUSEL", ItemAction.OPEN_CAROUSEL),
-            MenuItem("CONTROLS", ItemAction.OPEN_CONTROLS),
-            MenuItem("SETTINGS", ItemAction.OPEN_SETTINGS),
-            MenuItem("UPDATE", ItemAction.FORCE_UPDATE),
-            MenuItem("ABOUT", ItemAction.OPEN_ABOUT),
-            MenuItem("RESUME", ItemAction.RESUME_IDLE),
+            MenuItem("GAMES", ItemAction.OPEN_SUBMENU, payload=MENU_GAMES, icon="games"),
+            MenuItem("DEMOS", ItemAction.OPEN_SUBMENU, payload=MENU_DEMOS, icon="demos"),
+            MenuItem("LOCK DEMO", ItemAction.OPEN_SUBMENU, payload=MENU_LOCK, icon="lock"),
+            MenuItem("CAROUSEL", ItemAction.OPEN_CAROUSEL, icon="carousel"),
+            MenuItem("SETTINGS", ItemAction.OPEN_SUBMENU, payload=MENU_SETTINGS, icon="settings"),
+            MenuItem("ABOUT", ItemAction.OPEN_ABOUT, icon="about"),
         ],
+        layout="grid",
     )
 
 
@@ -340,12 +430,16 @@ def build_menu_registry(playable=None) -> dict:
     """Return ``{menu_id: Menu}`` for every navigable submenu.
 
     The engine uses this to resolve ``OPEN_SUBMENU`` payloads into the actual
-    :class:`Menu` to push. Settings and Carousel are intentionally *not* in the
-    registry -- they are special inline screens pushed via their own actions
-    rather than plain data menus.
+    :class:`Menu` to push. The Settings submenu is a plain data menu here; the
+    General, Controls and Carousel screens are inline screens pushed via their
+    own actions.
     """
-    return {
+    registry = {
         MENU_GAMES: build_games_menu(playable),
-        MENU_DEMOS: build_demos_menu(),
+        MENU_DEMOS: build_demo_categories_menu(playable),
+        MENU_DEMOS_ALL: build_demos_menu(),
         MENU_LOCK: build_lock_menu(),
+        MENU_SETTINGS: build_settings_menu(),
     }
+    registry.update(build_demo_category_menus(playable))
+    return registry

@@ -320,15 +320,17 @@ class TestControllerFlowEndToEnd:
         menu = MenuSystem(json.loads(json.dumps(cfg)),
                           config_path=cfg_path, fps=0)
 
-        # Locate SETTINGS dynamically -- the main menu has grown over time
-        # (GAMES/DEMOS/CAROUSEL/CONTROLS/SETTINGS/UPDATE/ABOUT/RESUME), and a
-        # hardcoded index silently drove the test into the wrong submenu.
-        from src.menu.menu_data import build_main_menu
+        # Locate SETTINGS and GENERAL by label so a reordered menu cannot
+        # silently drive the test into the wrong screen.
+        from src.menu.menu_data import build_main_menu, build_settings_menu
         labels = [item.label for item in build_main_menu().items]
         settings_idx = labels.index("SETTINGS")
+        general_idx = [i.label for i in build_settings_menu().items].index("GENERAL")
 
         ctrl = ScriptedController(event_script=[
-            *([_press(Button.DOWN)] * settings_idx),  # -> SETTINGS
+            *([_press(Button.RIGHT)] * settings_idx),  # grid -> SETTINGS
+            _press(Button.A),      # open the Settings submenu
+            *([_press(Button.DOWN)] * general_idx),
             _press(Button.A),      # open inline Settings screen
             _press(Button.RIGHT),  # brightness +5 (consumed by settings screen)
             _press(Button.B),      # back out of Settings -> returns to the menu

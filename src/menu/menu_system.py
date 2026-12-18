@@ -9,20 +9,23 @@ screens on the 64x64 matrix and navigates them with the gamepad.
 
 Rendering (§4.3)
 ----------------
-* Title row at the top (centered, 5x7 font), then a vertical list of items.
-* The **selected** row is highlighted with a filled accent rectangle and bright
-  text; non-selected rows are dim. Disabled items render greyed and are skipped
-  when moving the cursor / cannot be activated.
-* A **scrolling viewport** shows only ``VISIBLE_ROWS`` items at a time; when the
-  list is longer, up/down arrow glyphs indicate off-screen items and the window
-  follows the selection.
+* ``layout == "grid"`` menus (the Main Menu) draw a 3-column grid of 16px
+  animated icons with the selected item's label underneath.
+* List menus draw a 5x7 title, then ``VISIBLE_ROWS`` rows in the 3x5 font. The
+  **selected** row is highlighted and marquee-scrolls a label too long to fit;
+  disabled items render greyed and are skipped. A slim scrollbar on the right
+  shows the window position when the list is longer than the screen.
+* Pushing or popping a menu slides the new screen in (skipped when ``fps=0``).
 * Everything is drawn to a single ``PIL.Image`` then pushed with
   ``matrix.SetImage`` -- the same pattern every existing display module uses.
 
 Navigation (§4.4)
 ------------------
-* ``UP`` / ``DOWN`` (PRESSED **and** REPEAT, for smooth held auto-scroll) move
-  the selection, wrapping around and skipping disabled rows.
+* Lists: ``UP`` / ``DOWN`` move the selection; a press wraps, a held REPEAT
+  stops at the ends and speeds up the longer it is held. ``LEFT`` / ``RIGHT``
+  jump a page.
+* Grid: ``LEFT`` / ``RIGHT`` step through items in reading order and ``UP`` /
+  ``DOWN`` change row, all wrapping.
 * ``A`` activates the selected item.
 * ``B`` pops one level off the navigation **stack**; at the root it returns
   ``MenuResult.resume()`` (back to IDLE).
@@ -54,6 +57,7 @@ from src.display import _fonts
 from src.display._shared import should_stop
 from src.display._utils import _scale_color
 from src.input import Button, EventType, wants_quit
+from src.menu import menu_icons
 from src.menu.menu_data import (
     ItemAction,
     Menu,
@@ -71,11 +75,30 @@ logger = logging.getLogger(__name__)
 
 SIZE = 64
 
-# Layout constants (5x7 font: glyph 5px + 1px spacing = 6px/char; ~10 chars/row).
-TITLE_Y = 2
-LIST_TOP = 13          # first item row y
-ROW_HEIGHT = 9         # 7px glyph + 2px gap
-VISIBLE_ROWS = 5       # rows that fit below the title (13 + 5*9 = 58 < 64)
+# List layout: 5x7 title, then rows in the 3x5 font (4px per char).
+TITLE_Y = 1
+RULE_Y = 9
+LIST_TOP = 11          # first item row y
+ROW_HEIGHT = 6         # 5px glyph + 1px gap
+VISIBLE_ROWS = 8       # 11 + 8*6 = 59 < 64
+TEXT_X = 2
+TEXT_W = 58            # x 2..59; the scrollbar owns x 61..62
+MAX_CHARS = (TEXT_W + 1) // 4
+SCROLL_X = 61
+
+# Grid layout (Main Menu): 3 columns of 16px icons, label underneath.
+GRID_COLS = 3
+GRID_X0, GRID_DX = 3, 21
+GRID_Y0, GRID_DY = 5, 22
+GRID_LABEL_Y = 51
+
+# Marquee: pause, scroll 1px per frame, pause, restart.
+MARQUEE_HOLD = 20
+
+# Held REPEAT moves 1 row, then 2, then 4 after this many repeats each.
+ACCEL_AFTER = 8
+
+SLIDE_FRAMES = 6
 
 # Colors
 BG_COLOR = (0, 0, 0)
@@ -84,8 +107,10 @@ HILITE_BG = (30, 70, 120)
 TEXT_SELECTED = (255, 255, 255)
 TEXT_NORMAL = (150, 150, 160)
 TEXT_DISABLED = (70, 70, 75)
-ARROW_COLOR = (160, 160, 90)
-VERSION_COLOR = (50, 50, 60)
+RULE_COLOR = _scale_color(TITLE_COLOR, 0.4)
+SCROLL_TRACK = (35, 35, 45)
+SCROLL_THUMB = (140, 140, 160)
+GRID_RING = (90, 170, 255)
 ABOUT_TITLE_COLOR = (120, 200, 255)
 ABOUT_TEXT_COLOR = (180, 180, 190)
 ABOUT_DIM_COLOR = (100, 100, 110)
@@ -120,6 +145,11 @@ class MenuSystem:
         # Cache version string once (avoid calling git every frame).
         self._version = get_version()
 
+        self._tick = 0
+        self._repeat_count = 0
+        self._slide = 0
+        self._last_img = None
+
     # ----- state-machine integration ----------------------------------------
     def set_config(self, config: dict) -> None:
         """Refresh our config snapshot (called by the state machine each cycle)."""
@@ -136,6 +166,9 @@ class MenuSystem:
         # clean and reflect any config change.
         self._registry = build_menu_registry(self._playable)
         self._stack = [[build_main_menu(), 0]]
+        self._tick = 0
+        self._slide = 0
+        self._last_img = None
 
         # The user pressed START to open the menu, so START is likely still held
         # or bouncing. We use BOTH a time-based grace period AND a release gate:
@@ -172,6 +205,9 @@ class MenuSystem:
                 return MenuResult.resume()
 
             if self._frame_dt:
+                if self._animating():
+                    self._tick += 1
+                    self._render(matrix)
                 time.sleep(self._frame_dt)
 
     # ----- event handling ----------------------------------------------------
@@ -200,12 +236,8 @@ class MenuSystem:
                     self._start_armed = True
                     continue
 
-            # UP/DOWN: honor PRESSED and REPEAT for smooth held auto-scroll.
-            if btn is Button.UP and (is_press or is_repeat):
-                self._move_selection(-1)
-                dirty = True
-            elif btn is Button.DOWN and (is_press or is_repeat):
-                self._move_selection(+1)
+            if btn in _NAV_BUTTONS and (is_press or is_repeat):
+                self._navigate(btn, is_repeat)
                 dirty = True
             elif is_press and btn is Button.A:
                 result = self._activate(matrix, controller)
@@ -239,25 +271,68 @@ class MenuSystem:
     def _selected(self, value: int) -> None:
         self._stack[-1][1] = value
 
-    def _move_selection(self, direction: int) -> None:
-        """Move the cursor by ``direction`` (+1 down / -1 up), wrapping and
-        skipping disabled items so the cursor never lands on a greyed row."""
+    def _navigate(self, btn, is_repeat: bool) -> None:
+        self._repeat_count = self._repeat_count + 1 if is_repeat else 0
+        self._tick = 0
+        if self._current.layout == "grid":
+            step = {Button.UP: -GRID_COLS, Button.DOWN: GRID_COLS,
+                    Button.LEFT: -1, Button.RIGHT: 1}[btn]
+            self._move_selection(step)
+            return
+        if btn in (Button.LEFT, Button.RIGHT):
+            self._jump(-VISIBLE_ROWS if btn is Button.LEFT else VISIBLE_ROWS)
+            return
+        direction = -1 if btn is Button.UP else 1
+        if not is_repeat:
+            self._move_selection(direction)
+            return
+        if self._repeat_count <= ACCEL_AFTER:
+            steps = 1
+        elif self._repeat_count <= 2 * ACCEL_AFTER:
+            steps = 2
+        else:
+            steps = 4
+        for _ in range(steps):
+            self._move_selection(direction, wrap=False)
+
+    def _move_selection(self, direction: int, wrap: bool = True) -> None:
+        """Move the cursor by ``direction`` items, skipping disabled items so
+        the cursor never lands on a greyed row. Without ``wrap`` it stops at
+        the ends."""
         items = self._current.items
         n = len(items)
         if n == 0:
             return
         idx = self._selected
         for _ in range(n):
-            idx = (idx + direction) % n
+            idx += direction
+            if not wrap and not 0 <= idx < n:
+                return
+            idx %= n
             if items[idx].enabled:
                 self._selected = idx
                 return
         # All disabled (shouldn't happen) -- leave selection unchanged.
 
+    def _jump(self, delta: int) -> None:
+        items = self._current.items
+        if not items:
+            return
+        target = max(0, min(len(items) - 1, self._selected + delta))
+        if items[target].enabled:
+            self._selected = target
+            return
+        self._selected = target
+        self._move_selection(1 if delta > 0 else -1, wrap=False)
+        if not items[self._selected].enabled:
+            self._move_selection(-1 if delta > 0 else 1, wrap=False)
+
     def _push(self, menu: Menu) -> None:
         """Push a submenu onto the stack with a fresh selection at its first
         enabled item."""
         self._stack.append([menu, 0])
+        self._slide = 1
+        self._tick = 0
         # Snap to the first enabled item.
         for i, item in enumerate(menu.items):
             if item.enabled:
@@ -269,6 +344,8 @@ class MenuSystem:
         already at the root (caller then resumes to idle)."""
         if len(self._stack) > 1:
             self._stack.pop()
+            self._slide = -1
+            self._tick = 0
             return True
         return False
 
@@ -444,16 +521,69 @@ class MenuSystem:
                 time.sleep(self._frame_dt)
 
     # ----- rendering (§4.3) ---------------------------------------------------
+    def _animating(self) -> bool:
+        menu = self._current
+        if menu.layout == "grid":
+            return True
+        if not menu.items:
+            return False
+        return len(menu.items[self._selected].label) > MAX_CHARS
+
     def _render(self, matrix) -> None:
-        """Draw the current menu (title + scrolling item list) and SetImage it."""
+        """Draw the current menu and SetImage it, sliding in after a push/pop."""
+        if self._current.layout == "grid":
+            img = self._render_grid()
+        else:
+            img = self._render_list()
+        if self._slide and self._frame_dt and self._last_img is not None:
+            self._play_slide(matrix, self._last_img, img, self._slide)
+        self._slide = 0
+        self._last_img = img
+        matrix.SetImage(img)
+
+    def _play_slide(self, matrix, old, new, direction) -> None:
+        for k in range(1, SLIDE_FRAMES):
+            t = k / SLIDE_FRAMES
+            shift = int(SIZE * (1 - (1 - t) ** 2))
+            frame = Image.new("RGB", (SIZE, SIZE), BG_COLOR)
+            frame.paste(old, (-direction * shift, 0))
+            frame.paste(new, (direction * (SIZE - shift), 0))
+            matrix.SetImage(frame)
+            time.sleep(self._frame_dt)
+
+    def _render_grid(self) -> Image.Image:
+        menu = self._current
+        img = Image.new("RGB", (SIZE, SIZE), BG_COLOR)
+        draw = ImageDraw.Draw(img)
+        selected = self._selected
+        for i, item in enumerate(menu.items):
+            x = GRID_X0 + (i % GRID_COLS) * GRID_DX
+            y = GRID_Y0 + (i // GRID_COLS) * GRID_DY
+            is_sel = i == selected
+            if is_sel:
+                draw.rounded_rectangle([x - 2, y - 2, x + 17, y + 17], radius=3,
+                                       fill=_scale_color(HILITE_BG, 0.6),
+                                       outline=GRID_RING)
+            tick = self._tick if is_sel else 0
+            if not menu_icons.draw_icon(img, item.icon, x, y, tick, is_sel and item.enabled):
+                color = TEXT_SELECTED if is_sel else TEXT_NORMAL
+                _fonts._draw_text(draw, item.label[:2], x + 2, y + 4, color)
+        if menu.items:
+            label = menu.items[selected].label
+            lw = _fonts._text_width(label, scale=1)
+            _fonts._draw_text(draw, label, max(0, (SIZE - lw) // 2), GRID_LABEL_Y,
+                              TEXT_SELECTED)
+        return img
+
+    def _render_list(self) -> Image.Image:
         menu = self._current
         img = Image.new("RGB", (SIZE, SIZE), BG_COLOR)
         draw = ImageDraw.Draw(img)
 
-        # Title (centered).
-        title = menu.title
+        title = menu.title[:10]
         tw = _fonts._text_width(title, scale=1)
         _fonts._draw_text(draw, title, max(0, (SIZE - tw) // 2), TITLE_Y, TITLE_COLOR)
+        draw.line([(2, RULE_Y), (SIZE - 3, RULE_Y)], fill=RULE_COLOR)
 
         items = menu.items
         selected = self._selected
@@ -464,7 +594,7 @@ class MenuSystem:
             y = LIST_TOP + row * ROW_HEIGHT
             is_sel = idx == selected
             if is_sel:
-                draw.rectangle([0, y - 1, SIZE - 1, y + 7], fill=HILITE_BG)
+                draw.rectangle([0, y - 1, TEXT_X + TEXT_W, y + 4], fill=HILITE_BG)
 
             if not item.enabled:
                 color = TEXT_DISABLED
@@ -472,21 +602,33 @@ class MenuSystem:
                 color = TEXT_SELECTED
             else:
                 color = TEXT_NORMAL
-            _fonts._draw_text(draw, item.label, 3, y, color)
+            if is_sel and len(item.label) > MAX_CHARS:
+                strip = Image.new("RGB", (TEXT_W, 5), HILITE_BG)
+                _fonts._draw_tiny(strip, item.label, -self._marquee_offset(item.label), 0, color)
+                img.paste(strip, (TEXT_X, y))
+            else:
+                _fonts._draw_tiny(img, item.label[:MAX_CHARS], TEXT_X, y, color)
 
-        # Scroll indicators when items extend beyond the viewport.
-        if first > 0:
-            _draw_up_arrow(draw, SIZE - 6, LIST_TOP - 1, ARROW_COLOR)
-        if last < len(items):
-            _draw_down_arrow(draw, SIZE - 6, SIZE - 6, ARROW_COLOR)
+        if len(items) > VISIBLE_ROWS:
+            self._draw_scrollbar(draw, first, len(items))
+        return img
 
-        # Version string at the bottom of the main menu (always visible, dim).
-        ver_text = f"v:{self._version}"
-        vw = _fonts._text_width(ver_text, scale=1)
-        _fonts._draw_text(draw, ver_text, max(0, (SIZE - vw) // 2), SIZE - 7,
-                          VERSION_COLOR)
+    def _marquee_offset(self, label: str) -> int:
+        overflow = _fonts._tiny_width(label) - TEXT_W
+        if overflow <= 0:
+            return 0
+        phase = self._tick % (overflow + 2 * MARQUEE_HOLD)
+        return max(0, min(overflow, phase - MARQUEE_HOLD))
 
-        matrix.SetImage(img)
+    @staticmethod
+    def _draw_scrollbar(draw, first: int, count: int) -> None:
+        top = LIST_TOP - 1
+        height = VISIBLE_ROWS * ROW_HEIGHT
+        draw.line([(SCROLL_X + 1, top), (SCROLL_X + 1, top + height - 1)], fill=SCROLL_TRACK)
+        thumb = max(3, height * VISIBLE_ROWS // count)
+        span = count - VISIBLE_ROWS
+        y0 = top + (height - thumb) * first // span
+        draw.rectangle([SCROLL_X, y0, SCROLL_X + 1, y0 + thumb - 1], fill=SCROLL_THUMB)
 
     @staticmethod
     def _viewport(count: int, selected: int) -> tuple:
@@ -499,14 +641,4 @@ class MenuSystem:
         return first, first + VISIBLE_ROWS
 
 
-# ---------------------------------------------------------------------------
-# Small arrow glyphs for scroll indicators
-# ---------------------------------------------------------------------------
-def _draw_up_arrow(draw, x, y, color) -> None:
-    """Draw a small upward triangle (~5px wide) at (x, y)."""
-    draw.polygon([(x, y + 4), (x + 4, y + 4), (x + 2, y)], fill=color)
-
-
-def _draw_down_arrow(draw, x, y, color) -> None:
-    """Draw a small downward triangle (~5px wide) at (x, y)."""
-    draw.polygon([(x, y), (x + 4, y), (x + 2, y + 4)], fill=color)
+_NAV_BUTTONS = (Button.UP, Button.DOWN, Button.LEFT, Button.RIGHT)
