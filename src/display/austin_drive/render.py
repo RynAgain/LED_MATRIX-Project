@@ -643,7 +643,7 @@ class Renderer:
             for ring in polys:
                 draw.polygon([px(*p) for p in ring], fill=pal[kind])
         dim = _mix(pal["mark"], pal["ground"], 0.5)
-        for road_pts, _w, _tw, cls in world.roads:
+        for road_pts, _w, _tw, cls, _edge in world.roads:
             color = pal["mark"] if cls in ("motorway", "trunk", "primary") else dim
             draw.line([px(*p) for p in road_pts], fill=color)
         route = [(ex, ey)]

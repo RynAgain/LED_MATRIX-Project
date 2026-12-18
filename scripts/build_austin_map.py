@@ -8,6 +8,11 @@ inside the bounds, and writes a gzipped JSON in local metres.
 Map data (c) OpenStreetMap contributors, ODbL 1.0. The output is a derived
 database and stays under the ODbL.
 
+Also uses City of Austin Open Data (data.austintexas.gov, public): Traffic
+Signals (p53x-x73x) for retiming zones, leading pedestrian intervals and
+pedestrian hybrid beacons, and Radar Traffic Counts (i626-g7ub) for the hourly
+traffic profile.
+
     python scripts/build_austin_map.py                 # I-35 to Lamar, river to the Capitol
     python scripts/build_austin_map.py --west -97.770  # stretch west to MoPac
 """
@@ -19,6 +24,7 @@ import math
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -28,6 +34,13 @@ LAKE_RELATION = 32671
 TILE_LON, TILE_LAT = 0.010, 0.0075
 MARGIN = 0.0012
 QUANT = 2  # coordinates stored in half metres
+
+CITY = "https://data.austintexas.gov/resource"
+CITY_SIGNALS = "p53x-x73x"
+CITY_RADAR = "i626-g7ub"
+# Radar detectors on the edge of the downtown map: Cesar Chavez at I-35,
+# Congress at Barton Springs and N Lamar at 15th.
+RADAR_SITES = ("CESAR CHAVEZIH 35 WSR", "CONGRESSBARTON SPRINGS", "N Lamar15th")
 
 DEFAULT_BOUNDS = {"south": 30.2552, "north": 30.2785, "west": -97.7575, "east": -97.7300}
 ORIGIN = (30.2747, -97.7404)  # Texas State Capitol
@@ -110,6 +123,34 @@ def fetch_tiles(bounds, cache):
     return paths
 
 
+def fetch_city(bounds, cache):
+    """City of Austin signal inventory and radar volumes (cached JSON)."""
+    os.makedirs(cache, exist_ok=True)
+    box = f"within_box(location,{bounds['north']},{bounds['west']},{bounds['south']},{bounds['east']})"
+    signals = _get(f"{CITY}/{CITY_SIGNALS}.json?" + urllib.parse.urlencode({"$where": box, "$limit": 2000}),
+                   os.path.join(cache, "city_signals.json"))
+    sites = ",".join(f"'{s}'" for s in RADAR_SITES)
+    radar = _get(f"{CITY}/{CITY_RADAR}.json?" + urllib.parse.urlencode({
+        "$select": "hour,day_of_week,avg(volume) as v,count(*) as n",
+        "$where": f"intname in ({sites})", "$group": "hour,day_of_week", "$limit": 500}),
+        os.path.join(cache, "radar_profile.json"))
+    return signals, radar
+
+
+def traffic_profile(rows):
+    """Mean 15-minute volume by hour, weekday and weekend, scaled so the busiest hour is 1."""
+    sums = {False: [0.0] * 24, True: [0.0] * 24}
+    counts = {False: [0] * 24, True: [0] * 24}
+    for r in rows:
+        hour, weekend, n = int(r["hour"]), int(r["day_of_week"]) in (0, 6), int(r["n"])
+        sums[weekend][hour] += float(r["v"]) * n
+        counts[weekend][hour] += n
+    mean = {k: [s / c if c else 0.0 for s, c in zip(sums[k], counts[k])] for k in sums}
+    peak = max(mean[False] + mean[True]) or 1.0
+    return {"weekday": [round(v / peak, 2) for v in mean[False]],
+            "weekend": [round(v / peak, 2) for v in mean[True]]}
+
+
 # --- parsing --------------------------------------------------------------------------
 
 def parse(paths):
@@ -154,6 +195,69 @@ def parse_speed(value):
 
 
 # --- geometry ----------------------------------------------------------------------------
+
+TURN_BITS = {"left": 1, "slight_left": 1, "sharp_left": 1, "reverse": 1, "through": 2, "none": 2, "": 2,
+             "right": 4, "slight_right": 4, "sharp_right": 4, "merge_to_left": 2, "merge_to_right": 2}
+
+
+def parse_turns(value, lanes):
+    """'left|through;right' -> '16'-style string of per-lane bits (1 left, 2 through, 4 right)."""
+    if value is None:
+        return ""
+    parts = value.split("|")
+    if len(parts) != lanes:
+        return ""
+    out = []
+    for part in parts:
+        bits = 0
+        for turn in part.split(";"):
+            bits |= TURN_BITS.get(turn.strip(), 0)
+        out.append(str(bits or 2))
+    return "".join(out)
+
+
+def parse_bus(tags, suffix, lanes):
+    """Per-lane '0'/'1' bus-only string, from bus:lanes or the lanes:bus count (curb side)."""
+    for key in ("bus:lanes", "psv:lanes"):
+        value = tags.get(key + suffix)
+        if value:
+            parts = value.split("|")
+            if len(parts) == lanes:
+                return "".join("1" if p in ("designated", "only") else "0" for p in parts)
+    count = int(parse_height(tags.get("lanes:bus" + suffix)) or parse_height(tags.get("lanes:psv" + suffix)) or 0)
+    if 0 < count < lanes:
+        return "0" * (lanes - count) + "1" * count
+    return ""
+
+
+EDGE_SIDEWALK, EDGE_LIT, EDGE_CYCLE = 1, 2, 4
+
+
+def edge_flags(tags):
+    flags = 0
+    walk = [tags.get(k, "") for k in ("sidewalk", "sidewalk:both", "sidewalk:left", "sidewalk:right")]
+    if any(v.split(";")[0] in ("both", "left", "right", "yes", "separate") for v in walk):
+        flags |= EDGE_SIDEWALK
+    if tags.get("lit", "no") not in ("no", ""):
+        flags |= EDGE_LIT
+    if any(k.startswith("cycleway") and v not in ("no", "none", "separate") for k, v in tags.items()):
+        flags |= EDGE_CYCLE
+    return flags
+
+
+def crossing_kind(tags):
+    """1 signalised, 2 marked, 0 unmarked or not a road crossing."""
+    if tags.get("highway") not in ("crossing", "traffic_signals") and "crossing" not in tags:
+        return 0
+    if tags.get("crossing") == "traffic_signals" or tags.get("crossing:signals") == "yes":
+        return 1
+    marking = tags.get("crossing:markings")
+    if tags.get("crossing") in ("marked", "zebra", "uncontrolled") and marking != "no":
+        return 2
+    if marking and marking != "no":
+        return 2
+    return 0
+
 
 def signed_area(pts):
     return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1])) / 2
@@ -281,7 +385,24 @@ def dome_tiers(ring, height, base):
     return out
 
 
-def build(paths, bounds, west_label=""):
+def city_extras(signal_rows, radar_rows, proj):
+    """Signals as [x, y, zone, lpi, phb] (quantised metres) plus zone names and the hourly profile."""
+    zones, out = [], []
+    for row in signal_rows:
+        loc = row.get("location") or {}
+        coords = loc.get("coordinates")
+        if row.get("signal_status") != "TURNED_ON" or not coords:
+            continue
+        zone = row.get("corridor_retiming_zone") or ""
+        if zone not in zones:
+            zones.append(zone)
+        x, y = proj(coords[1], coords[0])
+        out.append([int(round(x * QUANT)), int(round(y * QUANT)), zones.index(zone),
+                    int(row.get("leading_pedestrian_interval") == "True"), int(row.get("signal_type") == "PHB")])
+    return {"city_signals": out, "zones": zones, "traffic_profile": traffic_profile(radar_rows) if radar_rows else None}
+
+
+def build(paths, bounds, west_label="", city=None):
     nodes, node_tags, ways, relations = parse(paths)
     proj = Projection(*ORIGIN)
     x0, y0 = proj(bounds["south"], bounds["west"])
@@ -364,6 +485,13 @@ def build(paths, bounds, west_label=""):
             fwd = int(parse_height(tags.get("lanes:forward")) or max(1, lanes // 2))
             back = int(parse_height(tags.get("lanes:backward")) or max(1, lanes - fwd))
         speed = parse_speed(tags.get("maxspeed")) or DRIVABLE[cls]
+        if is_oneway:
+            turns = (parse_turns(tags.get("turn:lanes") or tags.get("turn:lanes:forward"), fwd), "")
+            bus = (parse_bus(tags, "", fwd) or parse_bus(tags, ":forward", fwd), "")
+        else:
+            turns = (parse_turns(tags.get("turn:lanes:forward"), fwd), parse_turns(tags.get("turn:lanes:backward"), back))
+            bus = (parse_bus(tags, ":forward", fwd), parse_bus(tags, ":backward", back))
+        extra = [edge_flags(tags), turns[0], turns[1], bus[0], bus[1]]
         name = (tags.get("name") or tags.get("ref") or "").upper()
         if name not in name_index:
             name_index[name] = len(names)
@@ -375,7 +503,7 @@ def build(paths, bounds, west_label=""):
                 pts = [xy(s) for s in segment]
                 if all(inside(p) for p in (pts[0], pts[-1])) and len(segment) >= 2:
                     edges.append([segment[0], segment[-1], CLASS_CODE[cls], fwd, back, speed,
-                                  name_index[name], pts])
+                                  name_index[name], pts, extra])
                 segment = [r]
 
     edges = _largest_component(edges)
@@ -388,11 +516,36 @@ def build(paths, bounds, west_label=""):
         return int(round(v * QUANT))
 
     out_nodes = [[q(xy(r)[0]), q(xy(r)[1]), 1 if r in signals else 2 if r in stops else 0] for r in used]
-    out_edges = []
-    for a, b, cls, fwd, back, speed, name, pts in edges:
+    out_edges, out_extra = [], []
+    for a, b, cls, fwd, back, speed, name, pts, extra in edges:
         mid = simplify(pts, 0.5)[1:-1]
         out_edges.append([node_id[a], node_id[b], cls, fwd, back, speed, name,
                           [c for p in mid for c in (q(p[0]), q(p[1]))]])
+        out_extra.append(extra)
+
+    # street furniture: crossings on drivable roads, lamps, trees and bus stops
+    crossings = []
+    on_road = {}
+    for refs, _tags in road_ways:
+        for i, r in enumerate(refs):
+            if r in node_tags and r not in on_road:
+                on_road[r] = (refs[max(0, i - 1)], refs[min(len(refs) - 1, i + 1)])
+    for r, (before, after) in on_road.items():
+        kind = crossing_kind(node_tags[r])
+        p = xy(r)
+        if kind and inside(p) and before != after:
+            (ax, ay), (bx, by) = xy(before), xy(after)
+            heading = round(math.degrees(math.atan2(by - ay, bx - ax))) % 180
+            crossings.append([q(p[0]), q(p[1]), kind, heading])
+    points = {"lamps": [], "trees": [], "bus_stops": []}
+    for r, tags in node_tags.items():
+        key = {"street_lamp": "lamps", "bus_stop": "bus_stops"}.get(tags.get("highway"))
+        if tags.get("natural") == "tree":
+            key = "trees"
+        if key and r in nodes:
+            p = xy(r)
+            if inside(p):
+                points[key] += [q(p[0]), q(p[1])]
 
     # water and parks
     water, islands = [], []
@@ -434,12 +587,18 @@ def build(paths, bounds, west_label=""):
         "names": names,
         "nodes": out_nodes,
         "edges": out_edges,
+        "edge_extra": out_extra,
+        "crossings": crossings,
+        "lamps": points["lamps"],
+        "trees": points["trees"],
+        "bus_stops": points["bus_stops"],
         "buildings": [[k, round(b, 1), round(h, 1), ring_out(r)] for k, b, h, r in buildings],
         "water": [ring_out(r) for r in water],
         "islands": [ring_out(r) for r in islands],
         "parks": [ring_out(r) for r in parks],
         "landmarks": landmarks,
         "area": west_label,
+        **(city_extras(*city, proj) if city else {}),
     }
 
 
@@ -499,10 +658,14 @@ def main():
     ap.add_argument("--cache", default=os.path.expanduser("~/.cache/led_matrix_osm"))
     ap.add_argument("--out", default=os.path.join(here, "..", "src", "display", "austin_drive", "data", "downtown.json.gz"))
     ap.add_argument("--tiles", nargs="*", help="use these .osm files instead of downloading")
+    ap.add_argument("--no-city", action="store_true", help="skip the City of Austin open data")
     args = ap.parse_args()
     bounds = {k: getattr(args, k) for k in DEFAULT_BOUNDS}
     paths = args.tiles or fetch_tiles(bounds, args.cache)
-    data = build(paths, bounds)
+    city = None
+    if not args.no_city:
+        city = tuple(json.load(open(p)) for p in fetch_city(bounds, args.cache))
+    data = build(paths, bounds, city=city)
     raw = json.dumps(data, separators=(",", ":")).encode()
     packed = gzip.compress(raw, 9, mtime=0)
     with open(args.out, "wb") as fh:
@@ -511,7 +674,9 @@ def main():
     h = (data["bounds"][3] - data["bounds"][1]) / QUANT / 1000
     print(f"{w:.2f} x {h:.2f} km: {len(data['buildings'])} prisms, {len(data['edges'])} road edges, "
           f"{len(data['nodes'])} nodes ({sum(n[2] == 1 for n in data['nodes'])} signals), "
-          f"{len(data['water'])} water, {len(data['parks'])} parks")
+          f"{len(data['water'])} water, {len(data['parks'])} parks, {len(data['crossings'])} crossings, "
+          f"{len(data['lamps']) // 2} lamps, {len(data['trees']) // 2} trees, {len(data['bus_stops']) // 2} bus stops, "
+          f"{len(data.get('city_signals', []))} city signals")
     print(f"json {len(raw) / 1e6:.2f} MB, gzip {len(packed) / 1e3:.0f} KB -> {os.path.normpath(args.out)}")
 
 
