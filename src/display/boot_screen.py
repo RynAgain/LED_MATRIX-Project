@@ -5,22 +5,20 @@ Boot screen animation for LED Matrix Project.
 Displays a startup animation when the service first launches.
 Shown once at boot before the main feature loop begins.
 
-Design (~4 seconds total):
-  - Phase 1: RGB panel self-test -- red/green/blue light bands sweep
-    across the matrix like a hardware check, with trailing sparkle
-  - Phase 2: "LED" letters drop in one by one with overshoot;
-    "MATRIX" types itself out underneath with a blinking cursor
-  - Phase 3: loading bar with a moving shine + the running version
-    (auto-bumping, from src.version) shown above it
+Design (~3 seconds total, any controller button skips):
+  - Phase 1: diagonal R/G/B wipe -- a quick panel self-test
+  - Phase 2: scattered pixels fly in to form "LED MATRIX"
+  - Phase 3: a shimmer crosses the logo; the status line shows the running
+    version (auto-bumping, from src.version) and PAD OK / NO PAD, and a
+    ready bar pulses under the logo
 """
 
 import math
 import random
 import time
-import threading
 import logging
 from PIL import Image, ImageDraw
-from src.display._fonts import FONT_5X7, _draw_char, _draw_text, _text_width
+from src.display._fonts import _draw_text, _draw_tiny, _text_width, _tiny_width
 from src.version import get_version
 
 logger = logging.getLogger(__name__)
@@ -32,32 +30,30 @@ FRAME_DUR = 1.0 / FPS
 
 # Color palette
 BG = (0, 0, 0)
-TEXT_COLOR_LED = (255, 255, 255)   # White for "LED"
-LED_GLOW = (0, 90, 140)            # Drop-shadow glow behind "LED"
-TEXT_COLOR_MATRIX = (0, 180, 255)  # Cyan for "MATRIX"
-BAR_BG = (20, 20, 30)              # Dark loading bar background
-BAR_FG = (0, 200, 100)             # Green loading bar fill
-BAR_SHINE = (180, 255, 210)        # Moving highlight on the bar
-VERSION_COLOR = (150, 150, 170)    # Version line
-DOT_COLOR = (80, 80, 120)          # Dim corner dots
-SWEEP_COLORS = [(255, 40, 40), (40, 255, 40), (60, 60, 255)]  # R, G, B bands
+TEXT_COLOR_LED = (190, 195, 215)
+TEXT_COLOR_MATRIX = (0, 180, 255)
+VERSION_COLOR = (150, 150, 170)
+PAD_OK_COLOR = (80, 220, 110)
+NO_PAD_COLOR = (220, 90, 80)
+READY_COLOR = (0, 220, 120)
+WIPE_COLORS = [(255, 40, 40), (40, 255, 40), (60, 60, 255)]
 
-# Duration of each phase in seconds
-PHASE_SWEEP = 1.1       # RGB self-test sweep
-PHASE_TEXT = 1.6        # Letter drop + typewriter
-PHASE_LOADING = 1.3     # Loading bar + version
-TOTAL_DURATION = PHASE_SWEEP + PHASE_TEXT + PHASE_LOADING
+PHASE_WIPE = 0.6
+PHASE_FLY = 1.4
+PHASE_STATUS = 1.0
+TOTAL_DURATION = PHASE_WIPE + PHASE_FLY + PHASE_STATUS
 
 # Layout
 LED_TEXT = "LED"
 LED_SCALE = 3
-LED_Y = 12
+LED_Y = 9
 MATRIX_TEXT = "MATRIX"
-MATRIX_Y = 38
-BAR_Y = 56
-BAR_H = 3
-BAR_MARGIN = 8
-VERSION_Y = 47
+MATRIX_Y = 35
+READY_Y = 46
+STATUS_Y = 57
+
+WIPE_BAND = 9
+_DIAGONALS = 2 * (SIZE - 1)
 
 
 def _blend_color(color, alpha):
@@ -65,12 +61,8 @@ def _blend_color(color, alpha):
     return tuple(int(c * alpha) for c in color)
 
 
-def _ease_out_back(t):
-    """Ease-out with a small overshoot (letters land with a bounce)."""
-    c1 = 1.70158
-    c3 = c1 + 1
-    t -= 1
-    return 1 + c3 * t * t * t + c1 * t * t
+def _ease_out_cubic(t):
+    return 1 - (1 - t) ** 3
 
 
 def _version_text():
@@ -81,180 +73,160 @@ def _version_text():
     return "V" + ver.upper()
 
 
-def _draw_sweep_frame(draw, t, max_t, rng):
-    """Phase 1: R/G/B light bands sweep across like a panel self-test."""
-    progress = t / max_t  # 0.0 to 1.0
+def _pad_connected(controller):
+    if controller is None:
+        return False
+    try:
+        return bool(controller.is_connected())
+    except Exception:  # noqa: BLE001 - status only, never break boot
+        return False
 
-    band_w = 10
-    travel = SIZE + band_w * 2
-    for i, color in enumerate(SWEEP_COLORS):
-        # Staggered starts; each band crosses the full panel
-        band_progress = progress * 1.6 - i * 0.22
-        if band_progress <= 0 or band_progress > 1.0:
-            continue
-        head_x = int(band_progress * travel) - band_w
-        for x_off in range(band_w):
-            x = head_x - x_off
-            if 0 <= x < SIZE:
-                fade = 1.0 - (x_off / band_w)
-                draw.line([(x, 0), (x, SIZE - 1)],
+
+def _logo_pixels():
+    """``[(x, y, color)]`` for every lit pixel of the finished logo."""
+    img = Image.new("RGB", (SIZE, SIZE), BG)
+    draw = ImageDraw.Draw(img)
+    led_w = _text_width(LED_TEXT, scale=LED_SCALE, spacing=2)
+    _draw_text(draw, LED_TEXT, (SIZE - led_w) // 2, LED_Y, TEXT_COLOR_LED,
+               scale=LED_SCALE, spacing=2)
+    mw = _text_width(MATRIX_TEXT, scale=1, spacing=1)
+    _draw_text(draw, MATRIX_TEXT, (SIZE - mw) // 2, MATRIX_Y, TEXT_COLOR_MATRIX,
+               scale=1, spacing=1)
+    px = img.load()
+    return [(x, y, px[x, y]) for y in range(SIZE) for x in range(SIZE)
+            if px[x, y] != BG]
+
+
+def _make_particles(rng):
+    """Each logo pixel gets a scattered start point and a left-to-right delay."""
+    particles = []
+    for x, y, color in _logo_pixels():
+        sx = rng.uniform(0, SIZE - 1)
+        sy = rng.uniform(0, SIZE - 1)
+        delay = (x / SIZE) * 0.45 + rng.uniform(0.0, 0.15)
+        particles.append((sx, sy, x, y, color, delay))
+    return particles
+
+
+def _draw_wipe_frame(img, progress):
+    """Phase 1: R, G and B bands sweep the panel along the x+y diagonal."""
+    draw = ImageDraw.Draw(img)
+    head = progress * (_DIAGONALS + WIPE_BAND * 3)
+    for i, color in enumerate(WIPE_COLORS):
+        band_head = head - i * WIPE_BAND
+        for off in range(WIPE_BAND):
+            d = int(band_head) - off
+            if 0 <= d <= _DIAGONALS:
+                fade = 1.0 - off / WIPE_BAND
+                draw.line([(d, 0), (0, d)] if d < SIZE else
+                          [(SIZE - 1, d - SIZE + 1), (d - SIZE + 1, SIZE - 1)],
                           fill=_blend_color(color, fade * fade))
 
-    # Sparkle: random pixels twinkle in the swept area
-    sparkle_count = 14
-    swept_limit = min(SIZE, int(progress * 1.6 * travel))
-    if swept_limit > 4:
-        for _ in range(sparkle_count):
-            px = rng.randrange(0, swept_limit)
-            py = rng.randrange(0, SIZE)
-            if px < SIZE:
-                draw.point((px, py), fill=_blend_color((255, 255, 255),
-                                                       rng.uniform(0.2, 0.8)))
 
-    # Fade the whole show out at the end of the phase
-    # (handled by the bands leaving the panel; sparkles thin naturally)
+def _draw_fly_frame(img, progress, particles):
+    """Phase 2: every logo pixel eases from its scattered start to its slot."""
+    span = 0.4
+    for sx, sy, tx, ty, color, delay in particles:
+        t = max(0.0, min(1.0, (progress - delay) / span))
+        e = _ease_out_cubic(t)
+        x = int(round(sx + (tx - sx) * e))
+        y = int(round(sy + (ty - sy) * e))
+        if 0 <= x < SIZE and 0 <= y < SIZE:
+            img.putpixel((x, y), _blend_color(color, 0.3 + 0.7 * t))
 
 
-def _draw_led_letters(draw, progress):
-    """Draw 'LED' with per-letter staggered drop-in and glow shadow."""
-    led_w = _text_width(LED_TEXT, scale=LED_SCALE, spacing=2)
-    led_x = (SIZE - led_w) // 2
-    char_w = 5 * LED_SCALE + 2  # glyph + spacing
-
-    for i, ch in enumerate(LED_TEXT):
-        # Each letter animates in its own staggered window
-        t = max(0.0, min(1.0, progress * 3.0 - i * 0.55))
-        if t <= 0:
-            continue
-        eased = _ease_out_back(t)
-        y = int(LED_Y - (1.0 - eased) * 20)
-        alpha = min(1.0, t * 2.0)
-        x = led_x + i * char_w
-        # Glow shadow (offset down-right)
-        _draw_char(draw, ch, x + 1, y + 1, _blend_color(LED_GLOW, alpha),
-                   scale=LED_SCALE)
-        _draw_char(draw, ch, x, y, _blend_color(TEXT_COLOR_LED, alpha),
-                   scale=LED_SCALE)
+def _shimmer(color, x, y, pos):
+    """Brighten a logo pixel near the moving diagonal highlight."""
+    dist = abs((x + y) - pos)
+    if dist >= 5:
+        return color
+    k = 1.0 - dist / 5
+    return tuple(int(c + (255 - c) * k) for c in color)
 
 
-def _draw_matrix_typewriter(draw, progress, tick):
-    """Draw 'MATRIX' typing itself out with a blinking cursor."""
-    # Typing happens in the second half of the text phase
-    type_progress = max(0.0, (progress - 0.45) / 0.55)
-    shown = min(len(MATRIX_TEXT), int(type_progress * (len(MATRIX_TEXT) + 1)))
-    if shown <= 0 and type_progress <= 0:
-        return
-    full_w = _text_width(MATRIX_TEXT, scale=1, spacing=1)
-    x = (SIZE - full_w) // 2
-    text = MATRIX_TEXT[:shown]
-    if text:
-        _draw_text(draw, text, x, MATRIX_Y, TEXT_COLOR_MATRIX,
-                   scale=1, spacing=1)
-    # Blinking cursor after the last typed char (hidden once complete)
-    if shown < len(MATRIX_TEXT) and (tick // 4) % 2 == 0:
-        cx = x + _text_width(text, scale=1, spacing=1) + (1 if text else 0)
-        draw.rectangle([cx, MATRIX_Y, cx + 2, MATRIX_Y + 6],
-                       fill=TEXT_COLOR_MATRIX)
+def _draw_logo(img, particles, shimmer_pos=None):
+    for _sx, _sy, x, y, color, _delay in particles:
+        if shimmer_pos is not None:
+            color = _shimmer(color, x, y, shimmer_pos)
+        img.putpixel((x, y), color)
 
 
-def _draw_text_frame(draw, t, max_t, tick):
-    """Phase 2: letter drop-in + typewriter."""
-    progress = t / max_t
-    _draw_led_letters(draw, progress)
-    _draw_matrix_typewriter(draw, progress, tick)
+def _draw_status_frame(img, progress, particles, pad_ok):
+    """Phase 3: shimmer the logo, show version + pad status, pulse ready."""
+    shimmer_pos = -8 + progress * (_DIAGONALS + 16)
+    _draw_logo(img, particles, shimmer_pos)
+    draw = ImageDraw.Draw(img)
 
-    # Corner dots fade in late
-    corner_alpha = max(0.0, min(1.0, (progress - 0.7) * 3.0))
-    if corner_alpha > 0:
-        dc = _blend_color(DOT_COLOR, corner_alpha)
-        for cx, cy in [(2, 2), (SIZE - 3, 2), (2, SIZE - 3), (SIZE - 3, SIZE - 3)]:
-            for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
-                draw.point((cx + dx, cy + dy), fill=dc)
+    grow = min(1.0, progress * 3.0)
+    half = int(20 * _ease_out_cubic(grow))
+    pulse = 0.55 + 0.45 * math.sin(progress * 4 * math.pi)
+    if half > 0:
+        draw.line([(CENTER - half, READY_Y), (CENTER + half - 1, READY_Y)],
+                  fill=_blend_color(READY_COLOR, pulse))
 
-
-def _draw_loading_frame(draw, t, max_t, tick):
-    """Phase 3: held text + loading bar with shine + version line."""
-    progress = t / max_t
-
-    # Keep the finished text visible
-    _draw_text_frame(draw, max_t, max_t, tick=1)  # tick=1: cursor hidden
-
-    # Version line (auto-bumping, e.g. V1.1.18)
-    ver = _version_text()
-    vw = _text_width(ver, scale=1, spacing=1)
-    _draw_text(draw, ver, (SIZE - vw) // 2, VERSION_Y,
-               VERSION_COLOR, scale=1, spacing=1)
-
-    # Loading bar
-    bar_x0 = BAR_MARGIN
-    bar_x1 = SIZE - BAR_MARGIN - 1
-    bar_w = bar_x1 - bar_x0
-    draw.rectangle([bar_x0, BAR_Y, bar_x1, BAR_Y + BAR_H], fill=BAR_BG)
-
-    eased = progress * progress * (3 - 2 * progress)  # smoothstep
-    fill_w = int(bar_w * eased)
-    if fill_w > 0:
-        for x_off in range(fill_w):
-            frac = x_off / max(bar_w, 1)
-            r = int(BAR_FG[0] + (50 * frac))
-            g = int(BAR_FG[1] + (55 * frac))
-            b = int(BAR_FG[2] - (50 * frac))
-            col = (min(r, 255), min(g, 255), max(b, 0))
-            draw.line([(bar_x0 + x_off, BAR_Y + 1),
-                       (bar_x0 + x_off, BAR_Y + BAR_H - 1)], fill=col)
-        # Moving shine sweeps the filled part
-        shine_x = bar_x0 + int((tick * 2) % max(fill_w, 1))
-        if shine_x <= bar_x0 + fill_w:
-            draw.line([(shine_x, BAR_Y + 1), (shine_x, BAR_Y + BAR_H - 1)],
-                      fill=BAR_SHINE)
+    _draw_tiny(img, _version_text(), 2, STATUS_Y, VERSION_COLOR)
+    pad = "PAD OK" if pad_ok else "NO PAD"
+    _draw_tiny(img, pad, SIZE - 2 - _tiny_width(pad), STATUS_Y,
+               PAD_OK_COLOR if pad_ok else NO_PAD_COLOR)
 
 
-def show(matrix, duration=None):
+def render_frame(elapsed, particles, pad_ok, duration=TOTAL_DURATION):
+    """The boot frame ``elapsed`` seconds into an animation of ``duration``."""
+    scale = duration / TOTAL_DURATION
+    p_wipe = PHASE_WIPE * scale
+    p_fly = PHASE_FLY * scale
+    p_status = PHASE_STATUS * scale
+    img = Image.new("RGB", (SIZE, SIZE), BG)
+    if elapsed < p_wipe:
+        _draw_wipe_frame(img, elapsed / p_wipe)
+    elif elapsed < p_wipe + p_fly:
+        _draw_fly_frame(img, (elapsed - p_wipe) / p_fly, particles)
+    else:
+        progress = min(1.0, (elapsed - p_wipe - p_fly) / p_status)
+        _draw_status_frame(img, progress, particles, pad_ok)
+    return img
+
+
+def _skip_pressed(controller):
+    if controller is None:
+        return False
+    try:
+        from src.input import EventType
+        return any(e.type is EventType.PRESSED for e in controller.poll_events())
+    except Exception:  # noqa: BLE001 - a flaky pad must not break boot
+        return False
+
+
+def show(matrix, duration=None, controller=None):
     """Display the boot screen animation on the LED matrix.
 
     Args:
         matrix: RGBMatrix instance (or simulator).
-        duration: Override total duration in seconds. None uses default (~4s).
+        duration: Override total duration in seconds. None uses default (~3s).
+        controller: optional Controller; any button press skips the
+            animation, and its connection state is shown on the status line.
     """
     if duration is None:
         duration = TOTAL_DURATION
 
     logger.info("Showing boot screen (%.1fs)", duration)
+    particles = _make_particles(random.Random(1234))
+    pad_ok = _pad_connected(controller)
     start = time.time()
-    rng = random.Random(1234)  # deterministic sparkle
-    tick = 0
-
-    # Scale phase durations proportionally if total duration differs
-    scale = duration / TOTAL_DURATION
-    p_sweep = PHASE_SWEEP * scale
-    p_text = PHASE_TEXT * scale
-    p_loading = PHASE_LOADING * scale
 
     try:
         while True:
             frame_start = time.time()
             elapsed = frame_start - start
-
             if elapsed >= duration:
                 break
+            if _skip_pressed(controller):
+                logger.info("Boot screen skipped")
+                break
 
-            img = Image.new("RGB", (SIZE, SIZE), BG)
-            draw = ImageDraw.Draw(img)
-            tick += 1
+            matrix.SetImage(render_frame(elapsed, particles, pad_ok, duration))
 
-            if elapsed < p_sweep:
-                _draw_sweep_frame(draw, elapsed, p_sweep, rng)
-            elif elapsed < p_sweep + p_text:
-                _draw_text_frame(draw, elapsed - p_sweep, p_text, tick)
-            else:
-                _draw_loading_frame(draw, elapsed - p_sweep - p_text,
-                                    p_loading, tick)
-
-            matrix.SetImage(img)
-
-            # Frame rate limiting
-            frame_time = time.time() - frame_start
-            sleep_time = FRAME_DUR - frame_time
+            sleep_time = FRAME_DUR - (time.time() - frame_start)
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
