@@ -8,7 +8,8 @@ wins; arenas rotate every match.
 
 Controls: D-pad moves, A fires (hold to keep firing). B fires a portal,
 alternating its two colours; hold B and press the D-pad to aim it, release
-to fire. Start+Select (or holding Start) quits. You are P1 against a bot.
+to fire. START pauses; Start+Select (or holding Start) quits. You are P1
+against a bot.
 """
 
 import logging
@@ -115,7 +116,7 @@ def _rumble_for(controller, events):
 
 
 def _run_interactive(matrix, controller, start_time):
-    from src.input.controller import wants_quit
+    from src.display._pause import game_should_exit
 
     show_banner(matrix, ["PORTAL", "READY!"], color=(255, 150, 40), hold=1.0)
     match = 0
@@ -127,7 +128,7 @@ def _run_interactive(matrix, controller, start_time):
                 return
             frame_start = time.monotonic()
             polled = controller.poll_events()
-            if wants_quit(controller):
+            if game_should_exit(matrix, controller):
                 return
             dx, dy, fire, portal = pad.read(controller, polled, game.players[0])
             if pad.aiming and pad.aim is not None:

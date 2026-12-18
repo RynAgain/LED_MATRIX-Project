@@ -16,8 +16,9 @@ Control scheme (INTERACTIVE mode, ``controller is not None``)
 - **UP / DOWN** (D-pad or analog Y) move the **left** paddle; level-polled via
   ``get_direction`` so holding moves continuously. The **right** paddle stays
   AI-controlled.
-- **Start + Select** (or hold Start ~1.5s) quits to the menu at any time, via
-  :func:`src.input.controller.wants_quit`.
+- **START** pauses (resume / restart / quit); **Start + Select** (or hold
+  Start ~1.5s) quits to the menu at any time, via
+  :func:`src.display._pause.game_should_exit`.
 - **Win / lose condition**: first player to :data:`WIN_SCORE` points. When
   either side reaches it, a brief result banner ("YOU WIN" / "YOU LOSE") is
   shown and ``run()`` returns to the menu. A scored point pauses briefly and the
@@ -427,7 +428,7 @@ def _run_demo(matrix, duration, start_time):
 
 def _run_interactive(matrix, controller, start_time):
     """INTERACTIVE loop: player (left paddle) vs AI; first to WIN_SCORE."""
-    from src.input.controller import wants_quit
+    from src.display._pause import game_should_exit
 
     show_banner(matrix, ["PONG", "READY"], hold=0.8)
 
@@ -441,7 +442,7 @@ def _run_interactive(matrix, controller, start_time):
             if should_stop():
                 return
             controller.poll_events()
-            if wants_quit(controller):
+            if game_should_exit(matrix, controller):
                 return
             frame_start = time.time()
 

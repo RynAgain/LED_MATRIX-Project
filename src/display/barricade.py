@@ -19,7 +19,8 @@ Control scheme (INTERACTIVE mode, ``controller is not None``)
 - **B** toggle between MOVE mode and WALL PLACEMENT mode
 - In wall mode: **D-pad** positions wall, **A** places, **B** cancels
 - **LEFT/RIGHT** in wall mode rotates wall (horizontal/vertical)
-- **Start + Select** (or hold Start ~1.5s) quits to menu
+- **START** pauses (resume / restart / quit); **Start + Select** (or hold
+  Start ~1.5s) quits to menu
 
 DEMO mode (``controller is None``) is AI vs AI at readable pace,
 auto-restarts on game end, runs until ``duration`` elapses or ``should_stop()``.
@@ -657,7 +658,8 @@ def _run_demo(matrix, duration, start_time):
 
 def _run_interactive(matrix, controller, start_time):
     """Player (P1) vs AI (P2) interactive game."""
-    from src.input.controller import wants_quit, Button, EventType
+    from src.display._pause import game_should_exit
+    from src.input.controller import Button, EventType
 
     _INTERACTIVE_MAX_SECONDS = 600  # 10 min cap
 
@@ -719,7 +721,7 @@ def _run_interactive(matrix, controller, start_time):
             if should_stop():
                 return
             events = controller.poll_events()
-            if wants_quit(controller):
+            if game_should_exit(matrix, controller):
                 return
 
             for ev in events:

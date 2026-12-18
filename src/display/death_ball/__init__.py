@@ -12,7 +12,7 @@ Controls (INTERACTIVE mode)
 - **A / UP** jump; in the air, flap (costs mana). Hold to harden the bubble.
 - **DOWN** dive in the air; **DOWN + A** on the ground slides
 - **B** blast (costs three flaps)
-- **Start + Select** quit to menu
+- **START** pauses (resume / restart / quit); **Start + Select** quits
 """
 
 import logging
@@ -103,7 +103,7 @@ def _rumble_for(controller, events):
 
 
 def _run_interactive(matrix, controller):
-    from src.input.controller import wants_quit
+    from src.display._pause import game_should_exit
 
     show_banner(matrix, ["DEATH BALL", "A:JUMP B:BLAST"], color=(201, 120, 255), hold=1.5)
     world = World()
@@ -114,7 +114,7 @@ def _run_interactive(matrix, controller):
             return
         frame_start = time.monotonic()
         polled = controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
         first, rest = _player_input(controller, polled)
         events = _frame(world, renderer,

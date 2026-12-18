@@ -5,7 +5,7 @@ lock delay, guideline gravity and scoring (T-spins, back-to-back, combos).
 
 Controls: LEFT/RIGHT move (held repeats), DOWN soft drop, UP hard drop,
 A rotate clockwise, B rotate counter-clockwise, SELECT hold.
-Start+Select (or holding Start) quits.
+START pauses; Start+Select (or holding Start) quits.
 """
 
 import logging
@@ -85,7 +85,7 @@ def _rumble_for(controller, events):
 
 
 def _run_interactive(matrix, controller, start_time):
-    from src.input.controller import wants_quit
+    from src.display._pause import game_should_exit
 
     show_banner(matrix, ["TETRIS", "READY"], hold=0.8)
     game, renderer = Game(), Renderer()
@@ -95,7 +95,7 @@ def _run_interactive(matrix, controller, start_time):
             return
         frame_start = time.monotonic()
         polled = controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
         soft = _apply(game, controller, polled)
         events = []

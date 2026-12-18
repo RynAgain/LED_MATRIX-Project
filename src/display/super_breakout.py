@@ -18,7 +18,7 @@ Control scheme (INTERACTIVE mode)
 - **A** launch ball (when stuck to paddle)
 - **B** rotate cube right (clockwise around Y)
 - **SELECT** rotate cube left
-- **Start + Select** quit to menu
+- **START** pauses (resume / restart / quit); **Start + Select** quits
 """
 
 import random
@@ -1186,7 +1186,8 @@ def _run_demo(matrix, duration, start_time):
 
 def _run_interactive(matrix, controller, start_time):
     """Player-controlled super breakout."""
-    from src.input.controller import wants_quit, Button, EventType
+    from src.display._pause import game_should_exit
+    from src.input.controller import Button, EventType
 
     game = SuperBreakoutGame()
     show_banner(matrix, ["SUPER BREAKOUT", "B:ROTATE A:LAUNCH"],
@@ -1200,7 +1201,7 @@ def _run_interactive(matrix, controller, start_time):
         frame_start = time.time()
 
         events = controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
 
         # Player input - smooth paddle movement

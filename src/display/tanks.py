@@ -6,7 +6,8 @@ INTERACTIVE mode: you are the BLUE tank (left) against the red AI:
 - D-pad LEFT/RIGHT drives the tank
 - D-pad UP/DOWN raises/lowers the barrel
 - Hold A to charge power (meter above the tank), release to FIRE
-- First to 5 knockouts wins. Start+Select (or hold Start) quits.
+- First to 5 knockouts wins. START pauses;
+  Start+Select (or hold Start) quits.
 """
 
 import time
@@ -15,7 +16,8 @@ import math
 import logging
 from PIL import Image, ImageDraw, ImageFont
 from src.display._shared import should_stop, interruptible_sleep, read_direction, safe_rumble, show_banner
-from src.input import Button, EventType, wants_quit
+from src.display._pause import game_should_exit
+from src.input import Button, EventType
 
 WIN_SCORE = 5
 
@@ -269,7 +271,7 @@ def run(matrix, duration=60, controller=None):
             
             # --- Tank 1: player input (interactive) or AI ---
             if interactive:
-                if wants_quit(controller):
+                if game_should_exit(matrix, controller):
                     break
                 events = controller.poll_events()
                 tank1.cooldown = max(0, tank1.cooldown - 1)

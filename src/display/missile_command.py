@@ -16,7 +16,7 @@ Control scheme (INTERACTIVE mode)
 ---------------------------------
 - **D-pad** move crosshair (8-way)
 - **A** fire interceptor at the crosshair
-- **Start + Select** quit to menu
+- **START** pauses (resume / restart / quit); **Start + Select** quits
 """
 
 import random
@@ -592,7 +592,8 @@ def _run_demo(matrix, duration, start_time):
 
 def _run_interactive(matrix, controller, start_time):
     """Player-controlled missile command."""
-    from src.input.controller import wants_quit, Button, EventType
+    from src.display._pause import game_should_exit
+    from src.input.controller import Button, EventType
 
     game = MissileCommandGame()
     show_banner(matrix, ["MISSILE CMD", "AIM:DPAD A:FIRE"],
@@ -606,7 +607,7 @@ def _run_interactive(matrix, controller, start_time):
         frame_start = time.time()
 
         events = controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
 
         d = read_direction(controller, cardinal_only=False)

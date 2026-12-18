@@ -111,6 +111,14 @@ def preserve_config_files():
 
 
 @pytest.fixture(autouse=True)
+def _no_controls_card_hold(monkeypatch):
+    """Game launches show a 3 s controls card; tests that need it pass ``hold``."""
+    from src.menu import controls_card
+
+    monkeypatch.setattr(controls_card, "HOLD_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _sdl_videodriver_dummy(monkeypatch):
     """Set SDL_VIDEODRIVER=dummy for every test and restore the original value
     on teardown via monkeypatch (guarantees cleanup even on test failure)."""

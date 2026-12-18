@@ -12,7 +12,8 @@ Control scheme (INTERACTIVE mode, ``controller is not None``)
 - **A** fires dual lasers (hold for continuous fire).
 - **B** barrel-rolls toward the held direction (deflects enemy fire).
 - **SELECT (hold)** boosts -- drains the boost meter, regenerates on release.
-- **Start + Select** (or hold Start) quits to menu.
+- **START** pauses (resume / restart / quit); **Start + Select** (or hold
+  Start) quits to menu.
 
 Aiming: lasers travel forward in world space; the HUD reticle shows exactly
 where they will be at the target's depth. Put the reticle on the enemy.
@@ -43,7 +44,8 @@ from src.display._shared import (
 )
 from src.display._fonts import _draw_text, _text_width
 from src.display.starfox_scene import draw_arwing, draw_corneria
-from src.input import Button, EventType, wants_quit
+from src.display._pause import game_should_exit, paused_seconds
+from src.input import Button, EventType
 
 logger = logging.getLogger(__name__)
 
@@ -1047,6 +1049,7 @@ def run(matrix, duration=60, controller=None):
         show_banner(matrix, ["STAR FOX", "READY!"], color=(100, 200, 255), hold=1.5)
 
     start_time = time.time()
+    paused_at_start = paused_seconds()
     frame = 0
     scroll_z = 0.0
     score = 0
@@ -1098,7 +1101,7 @@ def run(matrix, duration=60, controller=None):
             ship.boosting = False
 
             if interactive:
-                if wants_quit(controller):
+                if game_should_exit(matrix, controller):
                     break
                 # Read held direction BEFORE events so B can roll toward it
                 direction = read_direction(controller, cardinal_only=False)
@@ -1143,7 +1146,7 @@ def run(matrix, duration=60, controller=None):
             scroll_z += 0.05 * speed_mult
 
             # --- Stage transitions ---
-            elapsed = time.time() - start_time
+            elapsed = time.time() - start_time - (paused_seconds() - paused_at_start)
             new_stage = int(elapsed / stage_duration) % len(STAGES) if interactive else 0
             if new_stage != stage_idx:
                 stage_idx = new_stage

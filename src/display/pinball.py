@@ -15,7 +15,7 @@ kickback, and a left-lane shot that loops the arch scores an orbit. Plunging
 into the flashing top lane is the skill shot.
 
 Controls: LEFT/RIGHT flippers, hold and release A to plunge, UP and B nudge
-(the third nudge on a ball tilts it), START quits.
+(the third nudge on a ball tilts it), START pauses, START+SELECT quits.
 """
 
 import logging
@@ -1360,7 +1360,8 @@ def _run_demo(matrix, duration):
 
 
 def _run_interactive(matrix, controller):
-    from src.input.controller import Button, EventType, wants_quit
+    from src.display._pause import game_should_exit
+    from src.input.controller import Button, EventType
 
     game = PinballGame()
     game._show("PINBALL", FLIPPER, FPS * 2)
@@ -1368,7 +1369,7 @@ def _run_interactive(matrix, controller):
     while not should_stop():
         start = time.monotonic()
         events = controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
         fl = controller.is_pressed(Button.LEFT)
         fr = controller.is_pressed(Button.RIGHT)
