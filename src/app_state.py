@@ -759,7 +759,7 @@ class AppStateMachine:
         extended in Phase 5; here we just wire the launch + return transition.)
 
         Games do NOT time out -- they run indefinitely until the user exits
-        via the quit gesture (START to return to menu, or Start+Select combo).
+        via the pause menu (START) or the quit gesture (Start+Select).
         The duration is set to a very large value (24 hours) so that only
         user input or game-over logic ends the session.
         """
@@ -770,11 +770,21 @@ class AppStateMachine:
             return
 
         clear_stop()
+        from src.display._pause import FrameMemo, take_restart
         from src.main import run_feature
+        from src.menu import controls_card
+
+        take_restart()
+        matrix = FrameMemo(self.matrix)
+        try:
+            controls_card.show(matrix, self.controller, name)
+        except Exception:  # noqa: BLE001 - the card is cosmetic
+            logger.debug("Controls card failed for %s", name, exc_info=True)
         try:
             # Games get an effectively infinite duration (24 hours).
             # They only exit via:
-            #   1. wants_quit(controller) -- START press or Start+Select combo
+            #   1. game_should_exit(matrix, controller) -- pause-menu QUIT or
+            #      RESTART, Start+Select, or holding START
             #   2. Game-over logic within the game itself
             #   3. Process shutdown
             # This ensures the user is never kicked out of an active game
@@ -784,7 +794,12 @@ class AppStateMachine:
             # gains an optional controller kwarg in this phase; demos never pass
             # one (CONTROLLER_OVERHAUL.md §5.1). Game modules themselves are
             # converted to honor it in Phase 5.
-            run_feature(name, self.matrix, game_duration, controller=self.controller)
+            while True:
+                run_feature(name, matrix, game_duration, controller=self.controller)
+                if self._shutdown.is_set() or not take_restart():
+                    break
+                clear_stop()
+                logger.info("Restarting game '%s' from the pause menu", name)
         except Exception:  # noqa: BLE001 - a crashing game must not crash the app
             logger.error("Game '%s' crashed; returning to menu", name, exc_info=True)
         finally:

@@ -4,7 +4,7 @@
 DEMO mode (controller is None): smart AI plays. INTERACTIVE mode:
 - D-pad LEFT/RIGHT moves the cannon
 - A fires (max 2 shots in flight, classic-style)
-- Start+Select (or hold Start) quits to menu
+- START pauses (resume / restart / quit); Start+Select (or hold Start) quits
 """
 
 import time
@@ -14,7 +14,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 _DEFAULT_FONT = ImageFont.load_default()
 from src.display._shared import should_stop, read_direction, safe_rumble, show_banner
-from src.input import Button, EventType, wants_quit
+from src.display._pause import game_should_exit
+from src.input import Button, EventType
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,7 @@ def run(matrix, duration=60, controller=None):
             # --- Input (interactive) ---
             want_fire = False
             if interactive:
-                if wants_quit(controller):
+                if game_should_exit(matrix, controller):
                     break
                 events = controller.poll_events()
                 for ev in events:

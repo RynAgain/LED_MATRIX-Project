@@ -13,7 +13,7 @@ Controls (INTERACTIVE mode)
 - **LEFT / RIGHT** steer
 - **UP** speed up, **DOWN** slow down
 - **B** throw left, **A** throw right
-- **Start + Select** quit to menu
+- **START** pauses (resume / restart / quit); **Start + Select** quits
 """
 
 import logging
@@ -93,7 +93,7 @@ def _rumble_for(controller, events):
 
 
 def _run_interactive(matrix, controller):
-    from src.input.controller import wants_quit
+    from src.display._pause import game_should_exit
 
     show_banner(matrix, ["PKG BOY", "B:LEFT A:RIGHT"], color=(255, 153, 0), hold=1.5)
     game = Game()
@@ -104,7 +104,7 @@ def _run_interactive(matrix, controller):
             return
         frame_start = time.monotonic()
         polled = controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
         first, rest = _player_input(controller, polled)
         events = _frame(game, renderer, lambda tick: first if tick == 0 else rest)

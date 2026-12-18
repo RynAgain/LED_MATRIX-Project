@@ -537,9 +537,9 @@ def test_tilt_rumbles_once(monkeypatch):
     controller.rumble.assert_called_once_with(1.0, 80)
 
 
-def test_start_quits_interactive(monkeypatch):
+def test_start_select_quits_interactive(monkeypatch):
     game = pb.PinballGame(random.Random(0))
-    _, matrix = _run_control_frames(monkeypatch, game, [[], [], []], held=(Button.START,))
+    _, matrix = _run_control_frames(monkeypatch, game, [[], [], []], held=(Button.START, Button.SELECT))
     assert matrix.SetImage.call_count == 0
     matrix.Clear.assert_called_once()
 

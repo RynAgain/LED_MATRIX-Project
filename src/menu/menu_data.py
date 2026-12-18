@@ -145,6 +145,25 @@ _GAME_LABELS = {
     "tanks": "TANKS",
 }
 
+# Controls card shown before each game: "KEYS  ACTION" rows in the 3x5 font
+# (16 chars max, two spaces split key from action). START PAUSE is added.
+GAME_CONTROLS = {
+    "snake": ["L R  TURN", "UP   FORWARD"],
+    "tetris": ["L R  MOVE", "DOWN  SOFT DROP", "UP   HARD DROP", "A B  ROTATE", "SEL  HOLD"],
+    "pong": ["UP DN  PADDLE"],
+    "pinball": ["L R  FLIPPERS", "A    HOLD PLUNGE", "UP B  NUDGE"],
+    "starfox": ["PAD  FLY", "A    LASERS", "B    ROLL", "SEL  BOOST"],
+    "galaga": ["PAD  MOVE", "A B  FIRE"],
+    "missile_command": ["PAD  AIM", "A    FIRE"],
+    "space_invaders": ["L R  MOVE", "A    FIRE"],
+    "tanks": ["L R  DRIVE", "UP DN  AIM", "A    HOLD FIRE"],
+    "barricade": ["PAD  CURSOR", "A    CONFIRM", "B    WALL MODE", "SEL  TURN WALL"],
+    "package_boy": ["L R  STEER", "UP DN  SPEED", "B    THROW LEFT", "A    THROW RIGHT"],
+    "death_ball": ["L R  MOVE", "A UP  JUMP", "DOWN  DIVE", "B    BLAST"],
+    "super_breakout": ["L R  PADDLE", "A    LAUNCH", "B SEL  ROTATE"],
+    "portal_arena": ["PAD  MOVE", "A    FIRE", "B    PORTAL", "HOLD B  AIM"],
+}
+
 # A stable display order for games so the menu does not jitter run-to-run
 # (PLAYABLE_GAMES is a set, which is unordered).
 _GAME_ORDER = ["snake", "tetris", "pong", "pinball", "starfox", "galaga",

@@ -2,7 +2,7 @@
 
 Left/right turn relative to the chase camera once per press; release to rearm.
 Up or neutral continues forward, and down cannot reverse into the neck.
-Start+Select (or hold Start) returns to the menu. Interactive play is one round;
+START pauses; Start+Select (or hold Start) returns to the menu. Interactive play is one round;
 the demo restarts automatically. Movement remains on the classic flat board.
 """
 
@@ -210,7 +210,7 @@ def _run_demo(matrix, duration, start_time):
 
 def _run_interactive(matrix, controller, start_time):
     """INTERACTIVE loop: the player steers one round; see module docstring."""
-    from src.input.controller import wants_quit
+    from src.display._pause import game_should_exit
 
     show_banner(matrix, ["SNAKE", "READY"], hold=0.8)
 
@@ -224,7 +224,7 @@ def _run_interactive(matrix, controller, start_time):
         if should_stop():
             return
         controller.poll_events()
-        if wants_quit(controller):
+        if game_should_exit(matrix, controller):
             return
 
         d = read_direction(controller, cardinal_only=True)
