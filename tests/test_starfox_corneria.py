@@ -156,7 +156,7 @@ def test_interactive_keeps_wave_manager_and_controller(monkeypatch, caplog):
     controller.get_direction.return_value = (1, -1)
     controller.poll_events.return_value = []
     controller.is_pressed.side_effect = lambda button: button in (sf.Button.A, sf.Button.SELECT)
-    monkeypatch.setattr(sf, "wants_quit", lambda _: False)
+    monkeypatch.setattr(sf, "game_should_exit", lambda *_: False)
     monkeypatch.setattr(sf, "_CorneriaMission", lambda: pytest.fail("Interactive used demo director"))
     frames = run_frames(monkeypatch, 60, controller)
     assert frames[0].tobytes() != frames[-1].tobytes()
