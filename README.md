@@ -22,7 +22,7 @@ A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles t
 | Star Fox | Self-playing Corneria mission: wingmate fly-in, formations, rings, boss fight, victory flyout; also controller-playable |
 | Zelda Woods | Self-playing forest adventure with village errands, puzzles, sword combat and guardians; progress saves between slots |
 
-**Zelda Woods (work in progress)** is a self-playing forest adventure under **Demos > ZELDA WOODS** and **Lock Demo > ZELDA WOODS**. The current slice contains 5m57s of normal-speed adventuring: village errands, Lost Woods, Brook Crossing, a Sawmill log puzzle, Watchwood light routing, a stone/sluice shrine, guardian and treant encounters, and a return-home resolution. It is not yet the planned 20-minute first chapter. Progress saves between normal carousel slots and restarts; Lock Demo continues through the slice and repeats after its ending. The new entry joins the carousel through the existing registry sync; no local display settings need replacing.
+**Zelda Woods (work in progress)** is a self-playing forest adventure under **Demos > GAME DEMOS > ZELDA WOODS** and **Lock Demo > ZELDA WOODS**. The current slice contains 5m57s of normal-speed adventuring: village errands, Lost Woods, Brook Crossing, a Sawmill log puzzle, Watchwood light routing, a stone/sluice shrine, guardian and treant encounters, and a return-home resolution. It is not yet the planned 20-minute first chapter. Progress saves between normal carousel slots and restarts; Lock Demo continues through the slice and repeats after its ending. The new entry joins the carousel through the existing registry sync; no local display settings need replacing.
 
 ### Visual Effects
 | Feature | Description |
@@ -95,11 +95,12 @@ The matrix is controlled with a generic USB gamepad (GameCube-style). There is
 
 | Input | Action |
 |-------|--------|
-| **Start** | Open the on-matrix menu (from the idle demo carousel) |
+| **Start** | Open the on-matrix menu (from the idle demo carousel); pause a game |
 | **D-pad / analog stick** | Navigate menus; move in games |
 | **A** | Select / confirm (and primary game action) |
 | **B** | Back / cancel (and secondary game action) |
 | **Start + Select** (or hold **Start** ~1.5s) | Quit the current game/menu back to the idle demo |
+| **Left / Right** (in a list) | Jump a page |
 
 ### Behavior by mode
 
@@ -108,13 +109,17 @@ The app runs as a small state machine with three top-level modes:
 - **IDLE** -- the default demo carousel cycles through the enabled features
   exactly as before. Pressing **Start** breaks out of the demo and opens the
   menu.
-- **MENU** -- the on-matrix menu. **D-pad** moves the highlight, **A** selects,
-  **B** backs out one level (and resumes the demo at the root). From here you
-  can open the **Games** submenu to launch a playable game, open **Settings**
-  (live brightness + demo duration), or **Resume** the idle demo carousel.
-- **IN_GAME** -- a playable game (Snake, Tetris, Pong) runs interactively with
-  the controller forwarded to it. On game-over, or when you press the quit
-  gesture (**Start + Select**, or hold **Start**), control returns to the menu.
+- **MENU** -- the on-matrix menu: a grid of six icons (Games, Demos, Lock
+  Demo, Carousel, Settings, About). **D-pad** moves the highlight, **A**
+  selects, **B** backs out one level (and resumes the demo at the root);
+  **Start** also resumes. Demos are grouped into Clocks, Data, Media, Scenes,
+  Game Demos and Seasonal, plus All A-Z. Settings holds General (live
+  brightness + demo duration), Controls and Update; About shows the version.
+- **IN_GAME** -- a playable game runs interactively with the controller
+  forwarded to it, after a short card listing its controls (A, B or Start
+  skips it). **Start** pauses with Resume / Restart / Quit. On game-over, or
+  the quit gesture (**Start + Select**, or hold **Start**), control returns
+  to the menu.
 
 Closing the simulator window (or a controller window-close event) cleanly shuts
 the whole application down.
@@ -283,7 +288,7 @@ IDLE  --(press Start)-->  MENU  --(select a game)-->  IN_GAME
 
 - **IDLE** runs the demo carousel (the classic feature-cycling loop).
 - **MENU** is the data-driven on-matrix menu in [`src/menu/`](src/menu/menu_system.py)
-  (Games submenu, inline Settings, Resume).
+  (icon grid, Games and Demos submenus, inline Settings).
 - **IN_GAME** runs a playable game with the controller forwarded to it.
 
 Input comes from a USB gamepad via [`src/input/`](src/input/controller.py)

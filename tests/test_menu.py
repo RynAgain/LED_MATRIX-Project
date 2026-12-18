@@ -36,11 +36,13 @@ from src.menu import MenuSystem
 from src.menu.carousel_screen import CarouselScreen
 from src.menu.menu_data import (
     MENU_DEMOS,
+    MENU_DEMOS_ALL,
     ItemAction,
     build_demos_menu,
     build_games_menu,
     build_main_menu,
     build_menu_registry,
+    build_settings_menu,
 )
 from src.menu.settings_screen import (
     BRIGHTNESS_MAX,
@@ -111,6 +113,19 @@ def _repeat(button):
     return [InputEvent(button, EventType.REPEAT, 0.0)]
 
 
+def _to_main(label):
+    """Grid presses from GAMES to ``label`` (RIGHT steps in reading order)."""
+    labels = [i.label for i in build_main_menu().items]
+    return [_press(Button.RIGHT)] * labels.index(label)
+
+
+def _to_settings(label):
+    """Presses that open Settings and land on its ``label`` row."""
+    labels = [i.label for i in build_settings_menu().items]
+    return (_to_main("SETTINGS") + [_press(Button.A)]
+            + [_press(Button.DOWN)] * labels.index(label))
+
+
 @pytest.fixture(autouse=True)
 def _clear_shared_stop():
     """Reset the global _shared stop flag around every test."""
@@ -139,21 +154,30 @@ def _make_menu(config=None, **kw):
 class TestMenuData:
     def test_main_menu_structure(self):
         menu = build_main_menu()
+        assert menu.layout == "grid"
         labels = [i.label for i in menu.items]
-        assert labels == ["GAMES", "DEMOS", "LOCK DEMO", "CAROUSEL", "CONTROLS",
-                          "SETTINGS", "UPDATE", "ABOUT", "RESUME"]
+        assert labels == ["GAMES", "DEMOS", "LOCK DEMO", "CAROUSEL",
+                          "SETTINGS", "ABOUT"]
         actions = [i.action for i in menu.items]
         assert actions == [
             ItemAction.OPEN_SUBMENU,
             ItemAction.OPEN_SUBMENU,
             ItemAction.OPEN_SUBMENU,
             ItemAction.OPEN_CAROUSEL,
-            ItemAction.OPEN_CONTROLS,
-            ItemAction.OPEN_SETTINGS,
-            ItemAction.FORCE_UPDATE,
+            ItemAction.OPEN_SUBMENU,
             ItemAction.OPEN_ABOUT,
-            ItemAction.RESUME_IDLE,
         ]
+        assert all(i.icon for i in menu.items)
+
+    def test_settings_submenu_holds_controls_and_update(self):
+        menu = build_settings_menu()
+        assert [(i.label, i.action) for i in menu.items] == [
+            ("GENERAL", ItemAction.OPEN_SETTINGS),
+            ("CONTROLS", ItemAction.OPEN_CONTROLS),
+            ("UPDATE", ItemAction.FORCE_UPDATE),
+            ("BACK", ItemAction.BACK),
+        ]
+        assert build_menu_registry()[build_main_menu().items[4].payload].id == menu.id
 
     def test_games_menu_from_playable(self):
         menu = build_games_menu()
@@ -193,29 +217,34 @@ class TestNavigation:
         # Renders happened (initial + after move).
         assert len(matrix.images) >= 2
 
-    def test_up_wraps_to_bottom(self, config):
-        """UP from the first item wraps to the last (RESUME)."""
+    def test_grid_left_wraps_to_last(self, config):
         menu = _make_menu(config)
-        # UP wraps selection to last item ("RESUME"); A then activates it.
-        ctrl = FakeController(event_script=[_press(Button.UP), _press(Button.A)])
-        result = menu.run(FakeMatrix(), ctrl)
-        assert result.kind is MenuResultKind.RESUME
+        ctrl = FakeController(event_script=[_press(Button.LEFT), _press(Button.START)])
+        menu.run(FakeMatrix(), ctrl)
+        assert menu._stack[0][1] == len(build_main_menu().items) - 1
+
+    def test_grid_up_down_change_row(self, config):
+        menu = _make_menu(config)
+        ctrl = FakeController(event_script=[
+            _press(Button.RIGHT), _press(Button.DOWN), _press(Button.START)])
+        menu.run(FakeMatrix(), ctrl)
+        assert menu._stack[0][1] == 4
+        menu = _make_menu(config)
+        ctrl = FakeController(event_script=[_press(Button.UP), _press(Button.START)])
+        menu.run(FakeMatrix(), ctrl)
+        assert menu._stack[0][1] == 3
 
     def test_repeat_autoscroll_moves_selection(self, config):
         """A REPEAT DOWN event also advances the cursor (held auto-scroll)."""
         menu = _make_menu(config)
-        # REPEAT DOWN x8 lands on RESUME (idx 8); A activates it.
-        # Main menu: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #            SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8)
         ctrl = FakeController(event_script=[
-            _repeat(Button.DOWN), _repeat(Button.DOWN),
-            _repeat(Button.DOWN), _repeat(Button.DOWN),
-            _repeat(Button.DOWN), _repeat(Button.DOWN),
+            _press(Button.A),  # enter Games
             _repeat(Button.DOWN), _repeat(Button.DOWN),
             _press(Button.A),
         ])
         result = menu.run(FakeMatrix(), ctrl)
-        assert result.kind is MenuResultKind.RESUME
+        assert result.kind is MenuResultKind.LAUNCH_GAME
+        assert result.payload == "pong"
 
     def test_a_enters_games_submenu_then_launch(self, config):
         """A on GAMES pushes the submenu; A on first game launches it."""
@@ -279,22 +308,11 @@ class TestNavigation:
         assert result.kind is MenuResultKind.RESUME
 
     def test_resume_item_returns_resume(self, config):
-        """Selecting the RESUME item returns MenuResult.resume()."""
+        """A RESUME_IDLE item in any menu returns MenuResult.resume()."""
+        from src.menu.menu_data import Menu, MenuItem
         menu = _make_menu(config)
-        # Main menu: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #            SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8)
-        ctrl = FakeController(event_script=[
-            _press(Button.DOWN),  # DEMOS
-            _press(Button.DOWN),  # LOCK DEMO
-            _press(Button.DOWN),  # CAROUSEL
-            _press(Button.DOWN),  # CONTROLS
-            _press(Button.DOWN),  # SETTINGS
-            _press(Button.DOWN),  # UPDATE
-            _press(Button.DOWN),  # ABOUT
-            _press(Button.DOWN),  # RESUME
-            _press(Button.A),
-        ])
-        result = menu.run(FakeMatrix(), ctrl)
+        menu._stack = [[Menu("x", "X", [MenuItem("RESUME", ItemAction.RESUME_IDLE)]), 0]]
+        result = menu._activate(FakeMatrix(), FakeController())
         assert result.kind is MenuResultKind.RESUME
 
     def test_quit_window_close(self, config):
@@ -515,14 +533,8 @@ class TestSettingsInline:
         matrix = FakeMatrix()
         matrix.brightness = baseline
 
-        # Main: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #       SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8).
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
-            _press(Button.DOWN),   # -> CAROUSEL
-            _press(Button.DOWN),   # -> CONTROLS
-            _press(Button.DOWN),   # -> SETTINGS
+            *_to_settings("GENERAL"),
             _press(Button.A),      # open inline settings (screen.run starts)
             _press(Button.RIGHT),  # brightness +5 (consumed by settings screen)
             _press(Button.B),      # back out of settings -> returns to menu
@@ -556,35 +568,46 @@ class TestDemosSubmenu:
         reg = build_menu_registry()
         assert MENU_DEMOS in reg
         assert reg[MENU_DEMOS].id == MENU_DEMOS
+        assert reg[MENU_DEMOS_ALL].id == MENU_DEMOS_ALL == build_demos_menu().id
 
     def test_navigate_into_demos_submenu(self, config):
-        """A on DEMOS (idx 1) pushes the demos submenu."""
+        """A on DEMOS (idx 1) pushes the demos categories submenu."""
         menu = _make_menu(config)
-        # Main: GAMES(0), DEMOS(1) -> A enters demos submenu.
-        # Then B pops back, START resumes.
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),  # -> DEMOS
+            *_to_main("DEMOS"),
             _press(Button.A),     # enter Demos submenu
-            _press(Button.B),     # pop back to Main
             _press(Button.START), # resume
         ])
         result = menu.run(FakeMatrix(), ctrl)
         assert result.kind is MenuResultKind.RESUME
+        assert menu._current.id == MENU_DEMOS
 
     def test_select_demo_returns_launch_demo(self, config):
         """Selecting a demo in the Demos submenu returns LAUNCH_DEMO."""
         menu = _make_menu(config)
-        # Main: GAMES(0), DEMOS(1) -> A enters demos submenu.
-        # First item in demos submenu is the first feature alphabetically.
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),  # -> DEMOS
-            _press(Button.A),     # enter Demos submenu
-            _press(Button.A),     # select first demo
+            *_to_main("DEMOS"),
+            _press(Button.A),     # enter Demos categories (CLOCKS first)
+            _press(Button.A),     # enter CLOCKS
+            _press(Button.A),     # select first clock
         ])
         result = menu.run(FakeMatrix(), ctrl)
         assert result.kind is MenuResultKind.LAUNCH_DEMO
-        # Payload is a valid feature name.
-        assert result.payload in LAUNCHABLE_MODULES
+        assert result.payload == build_menu_registry()["demos_clocks"].items[0].payload
+
+    def test_all_a_z_launches_first_by_label(self, config):
+        cats = [i.label for i in build_menu_registry()[MENU_DEMOS].items]
+        menu = _make_menu(config)
+        ctrl = FakeController(event_script=[
+            *_to_main("DEMOS"),
+            _press(Button.A),
+            *[_press(Button.DOWN)] * cats.index("ALL A-Z"),
+            _press(Button.A),
+            _press(Button.A),
+        ])
+        result = menu.run(FakeMatrix(), ctrl)
+        assert result.kind is MenuResultKind.LAUNCH_DEMO
+        assert result.payload == build_demos_menu().items[0].payload
 
 
 # ---------------------------------------------------------------------------
@@ -708,12 +731,8 @@ class TestCarouselScreen:
                           config_path=str(cfg_path), fps=0)
         matrix = FakeMatrix()
 
-        # Main: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #       SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8).
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
-            _press(Button.DOWN),   # -> CAROUSEL
+            *_to_main("CAROUSEL"),
             _press(Button.A),      # open carousel screen
             _press(Button.B),      # back out of carousel -> returns to menu
             _press(Button.START),  # resume to idle from the menu
@@ -849,7 +868,7 @@ class TestControllerScreen:
         assert json.loads(cfg_path.read_text()) == ctrl_cfg
 
     def test_controls_inline_from_menu(self, config, tmp_path):
-        """A on CONTROLS (idx 3) opens the inline controller screen."""
+        """A on SETTINGS > CONTROLS opens the inline controller screen."""
         cfg_path = tmp_path / "config.json"
         cfg_path.write_text(json.dumps(config))
 
@@ -857,13 +876,8 @@ class TestControllerScreen:
                           config_path=str(cfg_path), fps=0)
         matrix = FakeMatrix()
 
-        # Main: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #       SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8).
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
-            _press(Button.DOWN),   # -> CAROUSEL
-            _press(Button.DOWN),   # -> CONTROLS
+            *_to_settings("CONTROLS"),
             _press(Button.A),      # open controller screen
             _press(Button.B),      # back out of controls -> returns to menu
             _press(Button.START),  # resume to idle from the menu
@@ -912,20 +926,12 @@ class TestVersion:
 # ---------------------------------------------------------------------------
 class TestAboutScreen:
     def test_about_opens_and_b_returns(self, config):
-        """A on ABOUT (idx 7) opens the about screen; B returns to menu."""
+        """A on ABOUT opens the about screen; B returns to menu."""
         menu = _make_menu(config)
         matrix = FakeMatrix()
 
-        # Main: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #       SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8).
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
-            _press(Button.DOWN),   # -> CAROUSEL
-            _press(Button.DOWN),   # -> CONTROLS
-            _press(Button.DOWN),   # -> SETTINGS
-            _press(Button.DOWN),   # -> UPDATE
-            _press(Button.DOWN),   # -> ABOUT
+            *_to_main("ABOUT"),
             _press(Button.A),      # open about screen
             _press(Button.B),      # back out of about -> returns to menu
             _press(Button.START),  # resume to idle from the menu
@@ -941,7 +947,7 @@ class TestAboutScreen:
 # ---------------------------------------------------------------------------
 class TestForceUpdate:
     def test_update_opens_and_returns_to_menu(self, config, monkeypatch):
-        """A on UPDATE (idx 5) triggers the update screen and returns."""
+        """A on SETTINGS > UPDATE triggers the update screen and returns."""
         # Patch time.sleep to avoid real delays and run_force_update to be fast.
         import src.menu.update_screen as update_mod
         sleeps = []
@@ -950,15 +956,8 @@ class TestForceUpdate:
         menu = _make_menu(config)
         matrix = FakeMatrix()
 
-        # Main: GAMES(0), DEMOS(1), LOCK DEMO(2), CAROUSEL(3), CONTROLS(4),
-        #       SETTINGS(5), UPDATE(6), ABOUT(7), RESUME(8).
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
-            _press(Button.DOWN),   # -> CAROUSEL
-            _press(Button.DOWN),   # -> CONTROLS
-            _press(Button.DOWN),   # -> SETTINGS
-            _press(Button.DOWN),   # -> UPDATE
+            *_to_settings("UPDATE"),
             _press(Button.A),      # trigger force update
             _press(Button.START),  # resume to idle from the menu
         ])
@@ -977,12 +976,7 @@ class TestForceUpdate:
         matrix = FakeMatrix()
 
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
-            _press(Button.DOWN),   # -> CAROUSEL
-            _press(Button.DOWN),   # -> CONTROLS
-            _press(Button.DOWN),   # -> SETTINGS
-            _press(Button.DOWN),   # -> UPDATE
+            *_to_settings("UPDATE"),
             _press(Button.A),      # trigger force update
             _press(Button.START),  # resume
         ])

@@ -38,6 +38,7 @@ from src.menu.menu_data import (
     MENU_LOCK,
     MENU_LOCK_DURATION,
     ItemAction,
+    build_demos_menu,
     build_duration_menu,
     build_lock_menu,
     build_main_menu,
@@ -134,7 +135,8 @@ class TestLockMenuData:
     def test_lock_menu_lists_every_launchable_feature(self):
         menu = build_lock_menu()
         names = [i.payload for i in menu.items if i.action is ItemAction.PICK_LOCK_DEMO]
-        assert names == sorted(LAUNCHABLE_MODULES.keys())
+        assert set(names) == set(LAUNCHABLE_MODULES)
+        assert [i.payload for i in build_demos_menu().items[:-1]] == names
         assert menu.items[-1].action is ItemAction.BACK
 
     def test_lock_menu_is_registered(self):
@@ -197,22 +199,22 @@ class TestLockMenuFlow:
         """Main -> LOCK DEMO -> first feature -> first duration -> result."""
         menu = _make_menu(config)
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
+            _press(Button.RIGHT),  # -> DEMOS
+            _press(Button.RIGHT),  # -> LOCK DEMO
             _press(Button.A),      # open lock submenu
             _press(Button.A),      # pick first feature -> duration menu pushed
             _press(Button.A),      # pick first duration (5 MIN)
         ])
         result = menu.run(FakeMatrix(), ctrl)
         assert result.kind is MenuResultKind.LAUNCH_LOCKED_DEMO
-        assert result.payload == sorted(LAUNCHABLE_MODULES.keys())[0]
+        assert result.payload == build_lock_menu().items[0].payload
         assert result.duration == LOCK_DURATIONS[0][1]
 
     def test_second_duration_row_maps_to_second_duration(self, config):
         menu = _make_menu(config)
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
+            _press(Button.RIGHT),  # -> DEMOS
+            _press(Button.RIGHT),  # -> LOCK DEMO
             _press(Button.A),      # open lock submenu
             _press(Button.A),      # pick first feature
             _press(Button.DOWN),   # -> 10 MIN
@@ -226,8 +228,8 @@ class TestLockMenuFlow:
         the lock feature list, and START then resumes normally."""
         menu = _make_menu(config)
         ctrl = FakeController(event_script=[
-            _press(Button.DOWN),   # -> DEMOS
-            _press(Button.DOWN),   # -> LOCK DEMO
+            _press(Button.RIGHT),  # -> DEMOS
+            _press(Button.RIGHT),  # -> LOCK DEMO
             _press(Button.A),      # open lock submenu
             _press(Button.A),      # pick feature -> duration menu
             _press(Button.B),      # back out to the feature list
