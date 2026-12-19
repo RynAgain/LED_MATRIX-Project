@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 
 from src.display._fonts import _draw_tiny, _tiny_width
 from src.display.austin_drive.sim import CAR_LENGTH
-from src.display.austin_drive.world import EDGE_LIT, LANE_WIDTH, Grid
+from src.display.austin_drive.world import EDGE_LIT, EDGE_SIDEWALK, LANE_WIDTH, Grid, _offset_polyline
 
 WIDTH = HEIGHT = 64
 FOCAL = 44.0
@@ -45,6 +45,15 @@ WINDOW = 3.2
 GLASS = (26, 32, 42)
 LAMP_RGB = (255, 200, 120)
 BEAM_RGB = (255, 236, 190)
+SIDEWALK = 2.2
+CROSS_DEPTH = 3.0
+CROSS_PITCH = 1.2
+CROSS_VIEW = 90.0
+TREE_VIEW = 120.0
+TREE_TRUNK = 2.6
+TREE_TOP = 4.6
+TREE_RADIUS = 2.2
+WINDOW_VIEW = 110.0
 HIGHWAYS = ("motorway", "trunk", "motorway_link", "trunk_link")
 
 KIND_COLORS = {
@@ -57,18 +66,21 @@ DAY = {
     "sky_top": (40, 90, 170), "sky_low": (150, 185, 215), "ground": (104, 98, 88),
     "road": (46, 46, 52), "highway": (54, 54, 60), "water": (40, 90, 140), "park": (54, 96, 50),
     "island": (60, 92, 52), "mark": (190, 190, 190), "yellow": (200, 170, 40),
+    "sidewalk": (132, 128, 120), "curb": (170, 166, 158), "tree": (46, 92, 40), "trunk": (84, 64, 44),
     "light": 1.0, "windows": False,
 }
 NIGHT = {
     "sky_top": (4, 6, 18), "sky_low": (22, 26, 52), "ground": (26, 25, 28),
     "road": (14, 14, 18), "highway": (18, 18, 22), "water": (10, 20, 44), "park": (12, 26, 14),
     "island": (14, 26, 16), "mark": (90, 90, 90), "yellow": (110, 90, 20),
+    "sidewalk": (36, 35, 38), "curb": (54, 53, 56), "tree": (12, 24, 12), "trunk": (26, 20, 16),
     "light": 0.32, "windows": True,
 }
 DUSK = {
     "sky_top": (40, 40, 100), "sky_low": (220, 120, 80), "ground": (70, 62, 60),
     "road": (34, 32, 36), "highway": (40, 38, 42), "water": (40, 60, 110), "park": (40, 64, 40),
     "island": (44, 64, 40), "mark": (150, 140, 130), "yellow": (170, 130, 40),
+    "sidewalk": (88, 80, 78), "curb": (116, 108, 104), "tree": (30, 56, 30), "trunk": (56, 42, 32),
     "light": 0.7, "windows": True,
 }
 PATH = (40, 130, 255)
@@ -240,6 +252,9 @@ class Renderer:
             self._near_r = near(self.r_mid, ROAD_VIEW + 40)
             self._near_m = near((self.m_a + self.m_b) / 2, MARK_VIEW + DASH)
             self._near_l = near(self.lamps, LAMP_VIEW)
+            self._near_s = near(self.s_mid, ROAD_VIEW + 40)
+            self._near_c = near(self.c_mid, CROSS_VIEW + 10)
+            self._near_t = near(self.trees, TREE_VIEW)
             mask = np.zeros(len(self.b_radius), bool)
             mask[self._near_b] = True
             self._near_f = np.nonzero(mask[self.f_bld])[0] if len(self.f_bld) else np.zeros(0, int)
@@ -274,6 +289,37 @@ class Renderer:
         self.r_rad = np.max(np.hypot(*(self.r_quad - self.r_mid[:, None, :]).transpose(2, 0, 1)), axis=1) \
             if len(quads) else np.zeros(0)
         self.r_highway = np.array([item[1] in HIGHWAYS for item in self.world.road_quads], dtype=bool)
+        walks, curbs = [], []
+        for pts, width, _two_way, cls, edge in self.world.roads:
+            if cls in HIGHWAYS or edge is None or not edge.flags & EDGE_SIDEWALK:
+                continue
+            for sign in (-1, 1):
+                inner = _offset_polyline(pts, sign * width / 2)
+                outer = _offset_polyline(pts, sign * (width / 2 + SIDEWALK))
+                for i in range(len(pts) - 1):
+                    walks.append((inner[i], inner[i + 1], outer[i + 1], outer[i]))
+                    curbs.append((inner[i][0], inner[i][1], inner[i + 1][0], inner[i + 1][1], 2))
+        self.s_quad = np.array(walks, dtype=float).reshape(-1, 4, 2)
+        self.s_mid = self.s_quad.mean(axis=1)
+        self.s_rad = (np.max(np.hypot(*(self.s_quad - self.s_mid[:, None, :]).transpose(2, 0, 1)), axis=1)
+                      if len(walks) else np.zeros(0))
+        self._curbs = curbs
+        stripes = []
+        for cw in self.world.crosswalks:
+            if cw.kind not in (1, 2):
+                continue
+            ch, sh = math.cos(cw.heading), math.sin(cw.heading)
+            n = max(1, int(cw.width / CROSS_PITCH))
+            for k in range(n):
+                o = -cw.width / 2 + (k + 0.5) * cw.width / n
+                cx, cy = cw.x + sh * o, cw.y - ch * o
+                a, w = CROSS_DEPTH / 2, CROSS_PITCH * 0.25
+                stripes.append([(cx + ch * fx + sh * fy, cy + sh * fx - ch * fy)
+                                for fx, fy in ((-a, -w), (a, -w), (a, w), (-a, w))])
+        self.c_quad = np.array(stripes, dtype=float).reshape(-1, 4, 2)
+        self.c_mid = self.c_quad.mean(axis=1)
+        self.c_rad = np.full(len(stripes), CROSS_DEPTH / 2 + 0.5)
+        self.trees = np.array(self.world.trees, dtype=float).reshape(-1, 2)
 
     def _build_marks(self):
         segs = []
@@ -283,6 +329,7 @@ class Renderer:
             for k in range(1, edge.lanes):
                 off = edge.lane_offset(k) + LANE_HALF if edge.two_way else edge.lane_offset(k) - LANE_HALF
                 segs.extend(_dashes(edge, off, True, 0))
+        segs.extend(self._curbs)
         m = np.array(segs, dtype=float).reshape(-1, 5)
         self.m_a, self.m_b, self.m_kind = m[:, 0:2], m[:, 2:4], m[:, 4].astype(int)
 
@@ -416,31 +463,41 @@ class Renderer:
         self._roads(draw, cam, pal)
 
     def _roads(self, draw, cam, pal):
-        near = self._local(cam)[1]
+        self._quads(draw, cam, pal, self.s_quad, self.s_mid, self.s_rad, self._near_s_idx(cam), ROAD_VIEW,
+                    np.array(pal["sidewalk"], float), 0.0)
+        base = np.where(self.r_highway[:, None], np.array(pal["highway"], float), np.array(pal["road"], float)) \
+            if len(self.r_highway) else np.zeros((0, 3))
+        self._quads(draw, cam, pal, self.r_quad, self.r_mid, self.r_rad, self._local(cam)[1], ROAD_VIEW, base, 0.0)
+
+    def _near_s_idx(self, cam):
+        self._local(cam)
+        return self._near_s
+
+    def _quads(self, draw, cam, pal, quads, mids, rads, near, view, colors, z):
+        """Ground quads near *cam*, painted far to near; *colors* is one RGB or one per quad."""
         if not len(near):
             return
-        keep, dist = _in_view(cam, self.r_mid[near], self.r_rad[near], ROAD_VIEW)
+        keep, dist = _in_view(cam, mids[near], rads[near], view)
         idx = near[keep]
         dist = dist[keep]
         if not len(idx):
             return
-        q = self.r_quad[idx]
-        r, d, v = _cam_np(cam, q[:, :, 0], q[:, :, 1], 0.0)
+        q = quads[idx]
+        r, d, v = _cam_np(cam, q[:, :, 0], q[:, :, 1], z)
         ok = (d >= NEAR).all(axis=1)
         dd = np.where(ok[:, None], d, 1.0)
         sx = CENTER_X + FOCAL * r / dd
         sy = CENTER_Y - FOCAL * v / dd
-        base = np.where(self.r_highway[idx][:, None], np.array(pal["highway"], float), np.array(pal["road"], float))
-        colors = [tuple(c) for c in _fog_np(base, dist, pal).tolist()]
+        rgb = colors[idx] if colors.ndim == 2 else np.broadcast_to(colors, (len(idx), 3))
+        fill = [tuple(c) for c in _fog_np(rgb, dist, pal).tolist()]
         coords = np.stack([sx, sy], axis=2).tolist()
-        order = np.argsort(-dist)
-        for k in order.tolist():
+        for k in np.argsort(-dist).tolist():
             if ok[k]:
-                draw.polygon([tuple(p) for p in coords[k]], fill=colors[k])
+                draw.polygon([tuple(p) for p in coords[k]], fill=fill[k])
             else:
                 poly = clip_project(list(zip(r[k].tolist(), d[k].tolist(), v[k].tolist())))
                 if len(poly) >= 3:
-                    draw.polygon(poly, fill=colors[k])
+                    draw.polygon(poly, fill=fill[k])
 
     def _markings(self, draw, cam, pal):
         near = self._local(cam)[2]
@@ -458,9 +515,12 @@ class Renderer:
         seg = np.stack([CENTER_X + FOCAL * ra / da, CENTER_Y - FOCAL * va / da,
                         CENTER_X + FOCAL * rb / db, CENTER_Y - FOCAL * vb / db], axis=1)[ok].tolist()
         kinds = self.m_kind[idx][ok].tolist()
-        colors = (pal["mark"], pal["yellow"])
+        colors = (pal["mark"], pal["yellow"], pal["curb"])
         for (x0, y0, x1, y1), kind in zip(seg, kinds):
             draw.line([(x0, y0), (x1, y1)], fill=colors[kind])
+        self._local(cam)
+        self._quads(draw, cam, pal, self.c_quad, self.c_mid, self.c_rad, self._near_c, CROSS_VIEW,
+                    np.array(pal["mark"], float), 0.02)
 
     def _path(self, draw, cam, traffic):
         pts = traffic.planned_path()
@@ -499,6 +559,11 @@ class Renderer:
         for i in self._lamps_in_view(cam):
             x, y = self.lamps[i]
             others.append((math.hypot(x - cam.x, y - cam.y), "lamp", (x, y)))
+        near_t = self._near_t
+        if len(near_t):
+            keep, dist = _in_view(cam, self.trees[near_t], TREE_RADIUS, TREE_VIEW)
+            for i, dt in zip(near_t[keep].tolist(), dist[keep].tolist()):
+                others.append((dt, "tree", tuple(self.trees[i])))
         others.sort(key=lambda it: -it[0])
         pending = iter(others)
         nxt = next(pending, None)
@@ -511,6 +576,8 @@ class Renderer:
                     self._car(draw, cam, *obj, dist, pal)
                 elif kind == "lamp":
                     self._lamp(draw, cam, *obj, dist, pal)
+                elif kind == "tree":
+                    self._tree(draw, cam, *obj, dist, pal)
                 else:
                     self._signal(draw, cam, obj, traffic, dist)
                 nxt = next(pending, None)
@@ -593,21 +660,26 @@ class Renderer:
         z = z0 + spacing * 0.6
         k = 0
         windows = pal["windows"]
-        if windows:
+        panes = windows or fd < WINDOW_VIEW
+        if panes:
             screen = abs(FOCAL * (r[1] / d[1] - r[0] / d[0]))
             cols = max(1, min(int(width / WINDOW), int(screen / 2)))
+        if windows:
             lit_rgb = self._fog(_mix((250, 200, 110), color, 0.3), fd, pal)
+        else:
+            glass = _mix(color, (40, 60, 90) if b.kind == 2 else (28, 30, 36), 0.45)
         while z < z1 - 1.0:
             f = (z - z0) / span
             ra, da, va = r[0], d[0] + (d[3] - d[0]) * f, v[0] + (v[3] - v[0]) * f
             rb, db, vb = r[1], d[1] + (d[2] - d[1]) * f, v[1] + (v[2] - v[1]) * f
-            if windows:
+            if panes:
                 for j in range(cols):
-                    if (face * 131 + k * 17 + j * 29 + b.seed * 7) % 11 >= 5:
+                    if windows and (face * 131 + k * 17 + j * 29 + b.seed * 7) % 11 >= 5:
                         continue
                     u0, u1 = (j + 0.2) / cols, (j + 0.8) / cols
                     p = [(ra + (rb - ra) * u, da + (db - da) * u, va + (vb - va) * u) for u in (u0, u1)]
-                    out.append(([(CENTER_X + FOCAL * pr / pd, CENTER_Y - FOCAL * pv / pd) for pr, pd, pv in p], lit_rgb))
+                    out.append(([(CENTER_X + FOCAL * pr / pd, CENTER_Y - FOCAL * pv / pd) for pr, pd, pv in p],
+                                lit_rgb if windows else glass))
             else:
                 seg = [(CENTER_X + FOCAL * ra / da, CENTER_Y - FOCAL * va / da),
                        (CENTER_X + FOCAL * rb / db, CENTER_Y - FOCAL * vb / db)]
@@ -736,6 +808,27 @@ class Renderer:
         q = self._px(cam, a[0] + (b[0] - a[0]) * 0.6, a[1] + (b[1] - a[1]) * 0.6, CAR_HEIGHT - 0.05)
         if p and q:
             draw.line([p, q], fill=(255, 40, 30))
+
+    def _tree(self, draw, cam, x, y, dist, pal):
+        """A street tree: trunk plus a canopy disc that faces the camera."""
+        r, d, v = cam.to_cam(x, y, TREE_TOP)
+        if d <= NEAR + TREE_RADIUS:
+            return
+        cx, cy = CENTER_X + FOCAL * r / d, CENTER_Y - FOCAL * v / d
+        if dist < 60:
+            seg = _clip_segment(cam.to_cam(x, y, 0.0), cam.to_cam(x, y, TREE_TRUNK))
+            if seg:
+                draw.line(seg, fill=self._fog(pal["trunk"], dist, pal))
+        rad = FOCAL * TREE_RADIUS / d
+        jitter = (int(x * 7 + y * 13) % 5 - 2) * 4
+        color = self._fog(tuple(max(0, c + jitter) for c in pal["tree"]), dist, pal)
+        if rad < 0.8:
+            draw.point((cx, cy), fill=color)
+            return
+        draw.ellipse([cx - rad, cy - rad * 0.85, cx + rad, cy + rad * 0.85], fill=color)
+        if rad > 2.5:
+            hi = self._fog(_mix(pal["tree"], (120, 170, 80), 0.25 * pal["light"]), dist, pal)
+            draw.ellipse([cx - rad * 0.5, cy - rad * 0.7, cx + rad * 0.2, cy - rad * 0.1], fill=hi)
 
     def _lamp(self, draw, cam, x, y, dist, pal):
         seg = _clip_segment(cam.to_cam(x, y, 0.0), cam.to_cam(x, y, LAMP_HEIGHT))
