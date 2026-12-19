@@ -21,7 +21,9 @@ from src.display.austin_drive import render as render_mod
 from src.display.austin_drive import sim as sim_mod
 from src.display.austin_drive import world as world_mod
 from src.display.austin_drive.render import Camera, Renderer, clip_project, palette
-from src.display.austin_drive.sim import CAR_LENGTH, MIN_GAP, STOP_BACK, Traffic, Vehicle, idm, turn_lane, turn_speed
+from src.display.austin_drive.sim import (CAR_LENGTH, CLAIM_STALL, MIN_GAP, NPC_HIDDEN, SPAWN_CLEAR, STOP_BACK,
+                                          Traffic, Vehicle, density, entry_lane, idm, turn_kind, turn_lane,
+                                          turn_speed)
 from src.display.austin_drive.world import (ALL_RED, CYCLE, LANE_WIDTH, LPI, TURN_LEFT, TURN_RIGHT,
                                             TURN_THROUGH, YELLOW, Grid, World, angle_diff, short_name,
                                             traffic_level)
@@ -359,8 +361,9 @@ class TestDriving:
         other = Vehicle(edge_between(block, 4, 1), 95.0, 0, 5.0, (0, 200, 0), a.rng)
         other.route = [out]
         a.npcs, a.npc_count = [other], 1
-        assert a._merge_wait(a.ego, out) is None
-        assert a._merge_wait(other, out) is not None
+        by_edge = a._occupancy()
+        assert a._merge_wait(a.ego, out, by_edge) is None
+        assert a._merge_wait(other, out, by_edge) is not None
 
     def test_arrives_and_replans(self, block):
         tr = Traffic(block, seed=3, npc_count=0)
@@ -705,3 +708,113 @@ class TestBuilder:
         assert os.path.getsize(path) < 200_000
         with gzip.open(path, "rt") as fh:
             assert json.load(fh)["attribution"].startswith("Map data (c) OpenStreetMap")
+
+
+# --- traffic realism (part A) -------------------------------------------------------------
+
+class TestTrafficRealism:
+    def test_osm_turn_lanes_pick_the_lane(self):
+        w = World(block_data(lanes=3))
+        inc, straight, left = edge_between(w, 0, 1), edge_between(w, 1, 2), edge_between(w, 1, 4)
+        assert turn_kind(inc, straight) == TURN_THROUGH and turn_kind(inc, left) == TURN_LEFT
+        inc.turns = [TURN_LEFT, TURN_LEFT | TURN_THROUGH, TURN_THROUGH | TURN_RIGHT]
+        assert turn_lane(inc, left, current=2) == 1
+        assert turn_lane(inc, straight, current=0) == 1
+        assert turn_lane(inc, straight, current=2) is None
+        inc.bus = (2,)
+        assert turn_lane(inc, straight, current=2) == 1
+        assert turn_lane(inc, straight, current=2, bus=True) is None
+
+    def test_double_turn_lanes_keep_their_order(self):
+        w = World(block_data(lanes=3))
+        inc, left = edge_between(w, 0, 1), edge_between(w, 1, 4)
+        inc.turns = [TURN_LEFT, TURN_LEFT, TURN_THROUGH]
+        assert entry_lane(inc, left, 0) == 0
+        assert entry_lane(inc, left, 1) == 1
+
+    def test_bus_lanes_are_left_to_buses(self):
+        w = World(block_data(lanes=2))
+        e = edge_between(w, 0, 1)
+        e.bus = (1,)
+        tr = solo(w, e, s=20.0, lane=1, v=5.0)
+        assert tr.ego.target_lane() == 0
+        assert e.general_lanes() == [0]
+
+    def test_npc_count_follows_city_volume_profile(self, austin):
+        assert density(austin, 3) < density(austin, 8) <= density(austin, 17)
+        tr = Traffic(austin, seed=2, hour=3)
+        assert tr.npc_count == density(austin, 3)
+        tr.set_hour(17)
+        assert tr.npc_count == density(austin, 17)
+        fixed = Traffic(austin, seed=2, npc_count=5)
+        fixed.set_hour(17)
+        assert fixed.npc_count == 5
+
+    def test_new_cars_appear_out_of_view_and_apart(self, austin):
+        tr = Traffic(austin, seed=4, npc_count=0)
+        ex, ey, eh = tr.ego.pose()
+        made = []
+        for _ in range(40):
+            npc = tr._spawn(20.0, 200.0, pending=made)
+            if npc:
+                made.append(npc)
+        assert len(made) >= 20
+        for i, npc in enumerate(made):
+            x, y, _ = npc.pose()
+            dist = math.hypot(x - ex, y - ey)
+            fwd = (x - ex) * math.cos(eh) + (y - ey) * math.sin(eh)
+            side = abs((x - ex) * math.sin(eh) - (y - ey) * math.cos(eh))
+            assert not (dist < NPC_HIDDEN and fwd > -15 and side < fwd * 0.9 + 15)
+            assert npc.lane in npc.edge.general_lanes()
+            for other in made[:i]:
+                ox, oy, _ = other.pose()
+                assert math.hypot(x - ox, y - oy) >= SPAWN_CLEAR
+
+    def test_no_two_cars_share_a_lane_spot_downtown(self, austin):
+        tr = Traffic(austin, seed=1)
+        overlaps = set()
+        for _ in range(int(240 / 0.05)):
+            tr.step(0.05)
+            lanes = {}
+            for v in tr.vehicles:
+                lanes.setdefault((v.edge.id, round(v.lane_pos)), []).append(v)
+            for vs in lanes.values():
+                vs.sort(key=lambda v: v.s)
+                for a, b in zip(vs, vs[1:]):
+                    if b.s - a.s < CAR_LENGTH * 0.8:
+                        overlaps.add((id(a), id(b)))
+        assert not overlaps
+
+    def test_stalled_claim_lapses(self, block):
+        out = edge_between(block, 1, 2)
+        a = solo(block, edge_between(block, 0, 1), s=195.0, v=5.0, route=[out])
+        other = Vehicle(edge_between(block, 4, 1), 95.0, 0, 5.0, (0, 200, 0), a.rng)
+        other.route = [out]
+        a.npcs, a.npc_count = [other], 1
+        by_edge = a._occupancy()
+        assert a._merge_wait(a.ego, out, by_edge) is None
+        assert a._merge_wait(other, out, by_edge) is not None
+        a.ego.v, a.ego.still, a.ego.reason = 0.0, CLAIM_STALL + 0.5, "CAR"
+        a.t += CLAIM_STALL + 0.5
+        assert a._merge_wait(other, out, by_edge) is None
+
+    def test_closer_moving_car_merges_first(self, block):
+        out = edge_between(block, 1, 2)
+        a = solo(block, edge_between(block, 0, 1), s=192.0, v=5.0, route=[out])
+        other = Vehicle(edge_between(block, 4, 1), 98.0, 0, 5.0, (0, 200, 0), a.rng)
+        other.route = [out]
+        a.npcs, a.npc_count = [other], 1
+        by_edge = a._occupancy()
+        assert a._merge_wait(a.ego, out, by_edge) is not None
+        assert a._merge_wait(other, out, by_edge) is None
+        a.claims.clear()
+        other.v, other.reason = 0.0, "RED"
+        assert a._merge_wait(a.ego, out, a._occupancy()) is None
+
+    def test_trip_start_times_every_light_on_the_route(self, austin):
+        tr = Traffic(austin, seed=3, npc_count=0)
+        assert tr.destination
+        with patch.object(austin, "green_wave") as wave:
+            tr.start_trip()
+        assert wave.call_args.kwargs["skip_near"] is None
+        assert wave.call_args.args[0][0] is tr.ego.edge
