@@ -7,8 +7,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src.display._fonts import _draw_tiny, _tiny_width
-from src.display.austin_drive.sim import CAR_LENGTH
-from src.display.austin_drive.world import EDGE_LIT, EDGE_SIDEWALK, LANE_WIDTH, Grid, _offset_polyline
+from src.display.austin_drive.sim import CAR_LENGTH, turn_kind
+from src.display.austin_drive.world import (EDGE_LIT, EDGE_SIDEWALK, LANE_WIDTH, TURN_LEFT, TURN_THROUGH, Grid,
+                                            _offset_polyline)
 
 WIDTH = HEIGHT = 64
 FOCAL = 44.0
@@ -91,6 +92,17 @@ HUD_BG = (0, 0, 0)
 HUD_TEXT = (220, 230, 240)
 HUD_DIM = (120, 140, 160)
 CREDIT = "MAP: OSM"
+SPEED_SLOT = _tiny_width("88")
+SCROLL_SPEED = 10.0
+SCROLL_PAUSE = 1.2
+SCROLL_GAP = 12
+TURN_AHEAD = 400.0
+TURN_SHOW = 650.0
+FEET = 3.28084
+MILE = 1609.344
+# 5x5 turn arrows, rows top to bottom.
+ARROW = {TURN_LEFT: ("01000", "11110", "01010", "00010", "00010")}
+ARROW[-TURN_LEFT] = tuple(row[::-1] for row in ARROW[TURN_LEFT])
 
 
 @lru_cache(maxsize=256)
@@ -105,6 +117,53 @@ def _tiny(image, text, x, y, color):
     if text:
         image.paste(color, (int(x), int(y)), _tiny_mask(text))
     return _tiny_width(text)
+
+
+def _marquee(image, text, x0, x1, y, color, t, align="center"):
+    """Text in the box [x0, x1); too-long text pauses, then scrolls left and wraps around."""
+    room = x1 - x0
+    width = _tiny_width(text)
+    if width <= room:
+        x = {"left": x0, "right": x1 - width}.get(align, x0 + (room - width) // 2)
+        _tiny(image, text, x, y, color)
+        return
+    span = width + SCROLL_GAP
+    period = SCROLL_PAUSE + span / SCROLL_SPEED
+    shift = int(max(0.0, (t % period) - SCROLL_PAUSE) * SCROLL_SPEED)
+    strip = image.crop((x0, y, x1, y + 5))
+    for start in (-shift, span - shift):
+        if start < room:
+            strip.paste(color, (start, 0), _tiny_mask(text))
+    image.paste(strip, (x0, y))
+
+
+def distance_label(metres):
+    """US road-sign style: feet in 50s under 0.1 mi, else tenths of a mile."""
+    feet = metres * FEET
+    if feet < 528:
+        return "%dFT" % max(50, int(round(feet / 50.0)) * 50)
+    return "%.1fMI" % (metres / MILE)
+
+
+def next_turn(ego, limit=TURN_SHOW):
+    """(turn, metres, street) for the next turn onto a differently named street within *limit*.
+
+    Short unnamed OSM junction links are skipped, so the turn is judged street to street.
+    """
+    dist = ego.edge.length - ego.s
+    inc, name = ego.edge, ego.edge.name
+    for out in ego.route:
+        if dist > limit:
+            return None
+        if out.name and out.name != name:
+            kind = turn_kind(inc, out)
+            if kind != TURN_THROUGH and name:
+                return kind, dist, out.name
+            name = out.name
+        if out.name or out.length >= 15:
+            inc = out
+        dist += out.length
+    return None
 
 
 def _mix(a, b, k):
@@ -863,25 +922,38 @@ class Renderer:
 
     def _hud(self, image, draw, traffic):
         ego = traffic.ego
+        t = traffic.t
         draw.rectangle([0, 0, WIDTH - 1, 6], fill=HUD_BG)
         mph = str(int(round(ego.v / 0.44704)))
         waiting = ego.reason in ("RED", "YELLOW") and ego.v < 6
         speed_color = SIGNAL_RGB["red" if ego.reason == "RED" else "yellow"] if waiting else HUD_TEXT
-        x = 1 + _tiny(image, mph, 1, 1, speed_color) + 1
+        x = 1 + SPEED_SLOT - _tiny_width(mph)
+        x += _tiny(image, mph, x, 1, speed_color) + 1
+        x += _tiny(image, "MPH", x, 1, HUD_DIM) + 2
         dest = traffic.destination or "CRUISE"
-        if traffic.t - traffic.arrived_at < 3.0:
+        if t - traffic.arrived_at < 3.0:
             dest, color = "ARRIVED", SIGNAL_RGB["green"]
         else:
             color = PATH
-        if x + _tiny_width("MPH") + 3 + _tiny_width(dest) <= WIDTH - 1:
-            x += _tiny(image, "MPH", x, 1, HUD_DIM) + 1
-        while dest and x + 2 + _tiny_width(dest) > WIDTH - 1:
-            dest = dest[:-1]
-        _tiny(image, dest.strip(), WIDTH - 1 - _tiny_width(dest.strip()), 1, color)
+        _marquee(image, dest, x, WIDTH - 1, 1, color, t, align="right")
         draw.rectangle([0, HEIGHT - 7, WIDTH - 1, HEIGHT - 1], fill=HUD_BG)
-        name = CREDIT if int(traffic.t) % 30 >= 27 else (ego.edge.name or ("RAMP" if ego.edge.cls.endswith("_link") else ""))
-        name = name[:16]
-        _tiny(image, name, max(0, (WIDTH - _tiny_width(name)) // 2), HEIGHT - 6, HUD_TEXT if name != CREDIT else HUD_DIM)
+        y = HEIGHT - 6
+        if int(t) % 30 >= 27:
+            _tiny(image, CREDIT, (WIDTH - _tiny_width(CREDIT)) // 2, y, HUD_DIM)
+            return
+        turn = next_turn(ego)
+        if turn is not None and turn[1] <= TURN_AHEAD:
+            kind, metres, street = turn
+            rows = ARROW[TURN_LEFT if kind == TURN_LEFT else -TURN_LEFT]
+            for ry, row in enumerate(rows):
+                for rx, bit in enumerate(row):
+                    if bit == "1":
+                        image.putpixel((1 + rx, y + ry), PATH)
+            x = 7 + _tiny(image, distance_label(metres), 7, y, HUD_TEXT) + 2
+            _marquee(image, street, x, WIDTH - 1, y, PATH, t, align="left")
+            return
+        name = ego.edge.name or ("RAMP" if ego.edge.cls.endswith("_link") else "")
+        _marquee(image, name, 1, WIDTH - 1, y, HUD_TEXT, t)
 
     def overview(self, traffic, hour=12.0):
         """Top-down map of the planned trip with the route in blue."""
