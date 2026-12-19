@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw
 
 from src.display._fonts import _draw_tiny, _tiny_width
 from src.display.austin_drive.sim import CAR_LENGTH
+from src.display.austin_drive.world import EDGE_LIT, LANE_WIDTH, Grid
 
 WIDTH = HEIGHT = 64
 FOCAL = 44.0
@@ -33,6 +34,17 @@ LANE_HALF = 1.65
 LOCAL_STEP = 60.0
 LANDMARK = 3
 FLOODLIGHT = 0.8
+BODY_TOP = 0.8
+LAMP_VIEW = 120.0
+LAMP_HEIGHT = 7.0
+LAMP_POOL = 6.0
+LAMP_SPACING = 35.0
+BEAM_LENGTH = 24.0
+BEAM_VIEW = 60.0
+WINDOW = 3.2
+GLASS = (26, 32, 42)
+LAMP_RGB = (255, 200, 120)
+BEAM_RGB = (255, 236, 190)
 HIGHWAYS = ("motorway", "trunk", "motorway_link", "trunk_link")
 
 KIND_COLORS = {
@@ -212,6 +224,7 @@ class Renderer:
         self._build_faces()
         self._build_roads()
         self._build_marks()
+        self._build_lamps()
         self._local_at = None
 
     def _local(self, cam):
@@ -226,10 +239,11 @@ class Renderer:
             self._near_b = near(self.b_center, VIEW + self.b_radius)
             self._near_r = near(self.r_mid, ROAD_VIEW + 40)
             self._near_m = near((self.m_a + self.m_b) / 2, MARK_VIEW + DASH)
+            self._near_l = near(self.lamps, LAMP_VIEW)
             mask = np.zeros(len(self.b_radius), bool)
             mask[self._near_b] = True
             self._near_f = np.nonzero(mask[self.f_bld])[0] if len(self.f_bld) else np.zeros(0, int)
-        return self._near_b, self._near_r, self._near_m, self._near_f
+        return self._near_b, self._near_r, self._near_m, self._near_f, self._near_l
 
     def _build_faces(self):
         rows = []
@@ -272,6 +286,27 @@ class Renderer:
         m = np.array(segs, dtype=float).reshape(-1, 5)
         self.m_a, self.m_b, self.m_kind = m[:, 0:2], m[:, 2:4], m[:, 4].astype(int)
 
+    def _build_lamps(self):
+        """OSM street lamps, plus kerbside lamps along ways tagged lit=yes that have none mapped."""
+        pts = list(self.world.lamps)
+        mapped = Grid(32.0)
+        for x, y in pts:
+            mapped.add((x, y), x, y, x, y)
+        for edge in self.world.edges:
+            if not edge.flags & EDGE_LIT or (edge.twin is not None and edge.id > edge.twin.id):
+                continue
+            side = (edge.lanes + 0.5) * LANE_WIDTH if edge.two_way else (edge.lanes / 2 + 0.5) * LANE_WIDTH
+            s, k = LAMP_SPACING / 2, 0
+            while s < edge.length:
+                x, y, h = edge.sample(s)
+                off = side if k % 2 == 0 else -side
+                lx, ly = x + math.sin(h) * off, y - math.cos(h) * off
+                if not any(math.dist(p, (lx, ly)) < 15 for p in mapped.query(lx, ly, 15)):
+                    pts.append((lx, ly))
+                s += LAMP_SPACING
+                k += 1
+        self.lamps = np.array(pts, dtype=float).reshape(-1, 2)
+
     @staticmethod
     def _building_color(b):
         base = KIND_COLORS.get(b.kind, KIND_COLORS[0])
@@ -288,11 +323,64 @@ class Renderer:
         self._sky(draw, cam, pal)
         self._ground(draw, cam, pal)
         self._markings(draw, cam, pal)
+        night = self._night(pal)
+        if night:
+            image = self._glow(image, cam, traffic, night)
+            draw = ImageDraw.Draw(image)
         self._path(draw, cam, traffic)
         self._objects(draw, cam, traffic, pal, hour)
         if hud:
             self._hud(image, draw, traffic)
         return image
+
+    @staticmethod
+    def _night(pal):
+        """0 by day, 1 at full night."""
+        return max(0.0, min(1.0, (1.0 - pal["light"]) / (1.0 - NIGHT["light"])))
+
+    def _glow(self, image, cam, traffic, night):
+        """Headlight beams and lamp pools brighten the ground additively."""
+        mask = Image.new("L", (WIDTH, HEIGHT), 0)
+        md = ImageDraw.Draw(mask)
+        for i in self._lamps_in_view(cam):
+            x, y = self.lamps[i]
+            if (x - cam.x) * cam.ch + (y - cam.y) * cam.sh < LAMP_POOL + 4.0:
+                continue
+            for radius, level in ((LAMP_POOL, 16), (LAMP_POOL * 0.5, 34)):
+                ring = [(x + radius * math.cos(a), y + radius * math.sin(a))
+                        for a in np.linspace(0, 2 * math.pi, 10, endpoint=False)]
+                poly = clip_project([cam.to_cam(px, py, 0.0) for px, py in ring])
+                if len(poly) >= 3:
+                    md.polygon(poly, fill=level)
+        for veh in traffic.vehicles:
+            x, y, h = veh.pose()
+            # Cars behind the camera would wash the whole foreground.
+            if math.hypot(x - cam.x, y - cam.y) > BEAM_VIEW or (x - cam.x) * cam.ch + (y - cam.y) * cam.sh < 2.0:
+                continue
+            ch, sh = math.cos(h), math.sin(h)
+            # Oncoming beams would sweep across the near plane; those cars show their lamps instead.
+            if ch * cam.ch + sh * cam.sh < 0.3:
+                continue
+            front = veh.length / 2
+            for k, (near, far, width, level) in enumerate(((0.0, 0.45, 1.0, 120), (0.45, 1.0, 1.6, 70))):
+                a, b = front + BEAM_LENGTH * near, front + BEAM_LENGTH * far
+                wa, wb = 0.9 + width * near * 3, 0.9 + width * far * 3
+                quad = [(x + ch * a + sh * wa, y + sh * a - ch * wa), (x + ch * b + sh * wb, y + sh * b - ch * wb),
+                        (x + ch * b - sh * wb, y + sh * b + ch * wb), (x + ch * a - sh * wa, y + sh * a + ch * wa)]
+                poly = clip_project([cam.to_cam(px, py, 0.0) for px, py in quad])
+                if len(poly) >= 3:
+                    md.polygon(poly, fill=level)
+        glow = np.asarray(mask, dtype=float)[:, :, None] * (night / 255.0)
+        base = np.asarray(image, dtype=float)
+        out = base + glow * (np.array(BEAM_RGB, float) * 0.55)
+        return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGB")
+
+    def _lamps_in_view(self, cam):
+        near = self._local(cam)[4]
+        if not len(near):
+            return []
+        keep, _dist = _in_view(cam, self.lamps[near], LAMP_POOL, LAMP_VIEW)
+        return near[keep].tolist()
 
     def _fog(self, color, dist, pal):
         k = min(1.0, dist / VIEW) ** 1.4 * 0.8
@@ -408,6 +496,9 @@ class Renderer:
             dist = math.hypot(node.x - cam.x, node.y - cam.y)
             if dist < SIGNAL_VIEW and self._visible(cam, node.x, node.y, 2.0):
                 others.append((dist, "signal", node))
+        for i in self._lamps_in_view(cam):
+            x, y = self.lamps[i]
+            others.append((math.hypot(x - cam.x, y - cam.y), "lamp", (x, y)))
         others.sort(key=lambda it: -it[0])
         pending = iter(others)
         nxt = next(pending, None)
@@ -418,6 +509,8 @@ class Renderer:
                 dist, kind, obj = nxt
                 if kind == "car":
                     self._car(draw, cam, *obj, dist, pal)
+                elif kind == "lamp":
+                    self._lamp(draw, cam, *obj, dist, pal)
                 else:
                     self._signal(draw, cam, obj, traffic, dist)
                 nxt = next(pending, None)
@@ -433,7 +526,7 @@ class Renderer:
 
     def _building_faces(self, cam, pal):
         """[(distance, building, [(polygon, colour, stripes)])], far to near."""
-        near_b, _r, _m, near_f = self._local(cam)
+        near_b, _r, _m, near_f, _l = self._local(cam)
         if not len(near_b):
             return []
         keep = np.zeros(len(self.b_radius), bool)
@@ -470,6 +563,8 @@ class Renderer:
         current = None
         rl, dl, vl = r.tolist(), d.tolist(), v.tolist()
         fd_l, bld_l, z0_l, z1_l = fdist.tolist(), bld.tolist(), z0.tolist(), z1.tolist()
+        width_l = np.hypot(*(b - a).T).tolist()
+        sel_l = sel.tolist()
         for k in order:
             bi = bld_l[k]
             if current is None or current[1] is not buildings[bi]:
@@ -485,30 +580,38 @@ class Renderer:
             stripes = []
             b_obj = current[1]
             if ok[k] and fd_l[k] < 150 and b_obj.height > 6:
-                stripes = self._stripes(b_obj, rl[k], dl[k], vl[k], z0_l[k], z1_l[k], fd_l[k], color, pal)
+                stripes = self._stripes(b_obj, rl[k], dl[k], vl[k], z0_l[k], z1_l[k], fd_l[k], color, pal,
+                                        width_l[k], sel_l[k])
             current[2].append((poly, color, stripes))
         return out
 
-    def _stripes(self, b, r, d, v, z0, z1, fd, color, pal):
-        """Floor lines across a wall; camera-space values are linear in height."""
+    def _stripes(self, b, r, d, v, z0, z1, fd, color, pal, width, face):
+        """Floor lines across a wall, or lit windows at night; camera-space values are linear on a wall."""
         spacing = FLOOR * (1 if fd < 70 else 2)
         span = z1 - z0
         out = []
         z = z0 + spacing * 0.6
         k = 0
         windows = pal["windows"]
+        if windows:
+            screen = abs(FOCAL * (r[1] / d[1] - r[0] / d[0]))
+            cols = max(1, min(int(width / WINDOW), int(screen / 2)))
+            lit_rgb = self._fog(_mix((250, 200, 110), color, 0.3), fd, pal)
         while z < z1 - 1.0:
             f = (z - z0) / span
             ra, da, va = r[0], d[0] + (d[3] - d[0]) * f, v[0] + (v[3] - v[0]) * f
             rb, db, vb = r[1], d[1] + (d[2] - d[1]) * f, v[1] + (v[2] - v[1]) * f
-            seg = [(CENTER_X + FOCAL * ra / da, CENTER_Y - FOCAL * va / da),
-                   (CENTER_X + FOCAL * rb / db, CENTER_Y - FOCAL * vb / db)]
             if windows:
-                lit = ((b.seed * 31 + k * 17) % 7) < 4
-                stripe = self._fog(_mix((250, 200, 110), color, 0.35), fd, pal) if lit else color
+                for j in range(cols):
+                    if (face * 131 + k * 17 + j * 29 + b.seed * 7) % 11 >= 5:
+                        continue
+                    u0, u1 = (j + 0.2) / cols, (j + 0.8) / cols
+                    p = [(ra + (rb - ra) * u, da + (db - da) * u, va + (vb - va) * u) for u in (u0, u1)]
+                    out.append(([(CENTER_X + FOCAL * pr / pd, CENTER_Y - FOCAL * pv / pd) for pr, pd, pv in p], lit_rgb))
             else:
-                stripe = _mix(color, (30, 40, 60) if b.kind == 2 else (20, 20, 20), 0.35)
-            out.append((seg, stripe))
+                seg = [(CENTER_X + FOCAL * ra / da, CENTER_Y - FOCAL * va / da),
+                       (CENTER_X + FOCAL * rb / db, CENTER_Y - FOCAL * vb / db)]
+                out.append((seg, _mix(color, (30, 40, 60) if b.kind == 2 else (20, 20, 20), 0.35)))
             z += spacing
             k += 1
         return out
@@ -539,47 +642,113 @@ class Renderer:
         return best
 
     def _car(self, draw, cam, veh, x, y, h, is_lead, dist, pal):
+        """A two-tier car: body, then a glass cabin; the ego gets a Model 3 style fastback."""
         ch, sh = math.cos(h), math.sin(h)
-        hl, hw = CAR_LENGTH / 2, CAR_WIDTH / 2
-        corners = [(x + ch * fx - sh * fy, y + sh * fx + ch * fy)
-                   for fx, fy in ((hl, -hw), (hl, hw), (-hl, hw), (-hl, -hw))]
+        hl, hw = veh.length / 2, CAR_WIDTH / 2
+
+        def ring(back, front, half):
+            return [(x + ch * fx - sh * fy, y + sh * fx + ch * fy)
+                    for fx, fy in ((front, -half), (front, half), (back, half), (back, -half))]
+
         is_ego = veh is self._ego
         base = EGO if is_ego else veh.color
         light = max(pal["light"], 0.55)
+        outline = LEAD if is_lead else None
+        braking = veh.accel < -0.8 or veh.v < 0.3
+        night = pal["windows"]
+        body = ring(-hl, hl, hw)
+        if is_ego:
+            cabin_lo, cabin_hi = ring(-hl * 0.78, hl * 0.30, hw * 0.88), ring(-hl * 0.42, hl * 0.05, hw * 0.74)
+        else:
+            cabin_lo, cabin_hi = ring(-hl * 0.70, hl * 0.35, hw * 0.88), ring(-hl * 0.55, hl * 0.15, hw * 0.78)
+        glass = tuple(int(g + (c - g) * 0.12) for g, c in zip(GLASS, base))
+        for i, poly, lam in self._frustum(cam, body, body, 0.18, BODY_TOP):
+            color = tuple(int(c * (0.55 + 0.45 * lam) * light) for c in base)
+            draw.polygon(poly, fill=self._fog(color, dist, pal), outline=outline)
+            if i == 2:
+                self._tail_lights(draw, cam, body[2], body[3], dist, night, braking)
+            elif i == 0 and night:
+                self._head_lights(draw, cam, body[0], body[1])
+        deck = clip_project([cam.to_cam(px, py, BODY_TOP) for px, py in body])
+        if len(deck) >= 3:
+            draw.polygon(deck, fill=self._fog(tuple(int(c * 0.9 * light) for c in base), dist, pal))
+        top_z = CAR_HEIGHT
+        for i, poly, lam in self._frustum(cam, cabin_lo, cabin_hi, BODY_TOP, top_z):
+            color = tuple(int(c * (0.6 + 0.4 * lam) * light) for c in glass)
+            draw.polygon(poly, fill=self._fog(color, dist, pal))
+            if i == 2 and is_ego and braking:
+                self._high_stop(draw, cam, cabin_hi[2], cabin_hi[3])
+        roof = clip_project([cam.to_cam(px, py, top_z) for px, py in cabin_hi])
+        if len(roof) >= 3:
+            color = glass if is_ego else tuple(int(c * 0.85 * light) for c in base)
+            draw.polygon(roof, fill=self._fog(color, dist, pal), outline=outline)
+
+    def _frustum(self, cam, lo, hi, z0, z1):
+        """Visible side faces (index, polygon, sun) of a box whose top ring may be inset."""
         faces = []
         for i in range(4):
-            (ax, ay), (bx, by) = corners[i], corners[(i + 1) % 4]
+            (ax, ay), (bx, by) = lo[i], lo[(i + 1) % 4]
             nx, ny = by - ay, -(bx - ax)
             mx, my = (ax + bx) / 2, (ay + by) / 2
             if nx * (cam.x - mx) + ny * (cam.y - my) <= 0:
                 continue
             norm = math.hypot(nx, ny) or 1.0
             lam = max(0.0, (nx * SUN[0] + ny * SUN[1]) / norm)
-            faces.append((math.hypot(mx - cam.x, my - cam.y), i, ax, ay, bx, by, lam))
-        faces.sort(key=lambda f: -f[0])
-        braking = getattr(veh, "accel", 0.0) < -0.8 or veh.v < 0.3
-        for _fd, i, ax, ay, bx, by, lam in faces:
-            color = tuple(int(c * (0.55 + 0.45 * lam) * light) for c in base)
-            poly = clip_project([cam.to_cam(ax, ay, 0.15), cam.to_cam(bx, by, 0.15),
-                                 cam.to_cam(bx, by, CAR_HEIGHT), cam.to_cam(ax, ay, CAR_HEIGHT)])
+            (cx, cy), (dx, dy) = hi[(i + 1) % 4], hi[i]
+            poly = clip_project([cam.to_cam(ax, ay, z0), cam.to_cam(bx, by, z0),
+                                 cam.to_cam(cx, cy, z1), cam.to_cam(dx, dy, z1)])
             if len(poly) >= 3:
-                draw.polygon(poly, fill=self._fog(color, dist, pal), outline=LEAD if is_lead else None)
-            if i == 2:
-                self._tail_lights(draw, cam, ax, ay, bx, by, braking or pal["windows"], braking)
-        top = clip_project([cam.to_cam(px, py, CAR_HEIGHT) for px, py in corners])
-        if len(top) >= 3:
-            roof = tuple(int(c * 0.85 * light) for c in base)
-            draw.polygon(top, fill=self._fog(roof, dist, pal), outline=LEAD if is_lead else None)
+                faces.append((math.hypot(mx - cam.x, my - cam.y), i, poly, lam))
+        faces.sort(key=lambda f: -f[0])
+        return [(i, poly, lam) for _d, i, poly, lam in faces]
 
-    def _tail_lights(self, draw, cam, ax, ay, bx, by, on, bright):
-        if not on:
+    @staticmethod
+    def _px(cam, x, y, z):
+        r, d, v = cam.to_cam(x, y, z)
+        if d <= NEAR:
+            return None
+        return CENTER_X + FOCAL * r / d, CENTER_Y - FOCAL * v / d
+
+    def _tail_lights(self, draw, cam, a, b, dist, night, braking):
+        """Red lamps at both rear corners: dim lenses by day, running lights at night, bright on the brake."""
+        if braking:
+            color = (255, 40, 30)
+        elif night:
+            color = (180, 20, 14)
+        elif dist < 40:
+            color = (120, 24, 22)
+        else:
             return
-        color = (255, 30, 20) if bright else (150, 10, 10)
+        for f0, f1 in ((0.04, 0.3), (0.7, 0.96)):
+            p = self._px(cam, a[0] + (b[0] - a[0]) * f0, a[1] + (b[1] - a[1]) * f0, 0.62)
+            q = self._px(cam, a[0] + (b[0] - a[0]) * f1, a[1] + (b[1] - a[1]) * f1, 0.62)
+            if p and q:
+                draw.line([p, q], fill=color)
+
+    def _head_lights(self, draw, cam, a, b):
         for f in (0.15, 0.85):
-            px, py = ax + (bx - ax) * f, ay + (by - ay) * f
-            r, d, v = cam.to_cam(px, py, 0.9)
-            if d > NEAR:
-                draw.point((CENTER_X + FOCAL * r / d, CENTER_Y - FOCAL * v / d), fill=color)
+            p = self._px(cam, a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, 0.6)
+            if p:
+                draw.point(p, fill=BEAM_RGB)
+
+    def _high_stop(self, draw, cam, a, b):
+        p = self._px(cam, a[0] + (b[0] - a[0]) * 0.4, a[1] + (b[1] - a[1]) * 0.4, CAR_HEIGHT - 0.05)
+        q = self._px(cam, a[0] + (b[0] - a[0]) * 0.6, a[1] + (b[1] - a[1]) * 0.6, CAR_HEIGHT - 0.05)
+        if p and q:
+            draw.line([p, q], fill=(255, 40, 30))
+
+    def _lamp(self, draw, cam, x, y, dist, pal):
+        seg = _clip_segment(cam.to_cam(x, y, 0.0), cam.to_cam(x, y, LAMP_HEIGHT))
+        if not seg:
+            return
+        if dist < 70:
+            draw.line(seg, fill=self._fog((60, 62, 66), dist, pal))
+        if pal["windows"]:
+            hx, hy = seg[1]
+            if dist < 35:
+                draw.rectangle([hx - 1, hy, hx, hy], fill=LAMP_RGB)
+            else:
+                draw.point((hx, hy), fill=LAMP_RGB)
 
     def _signal(self, draw, cam, node, traffic, dist):
         heading = cam.heading

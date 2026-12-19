@@ -446,7 +446,7 @@ class TestRender:
         assert img.size == (64, 64) and img.mode == "RGB"
         assert any(p[2] > p[0] + 20 for p in (img.getpixel((x, 9)) for x in range(64)))
         car = [img.getpixel((x, y)) for x in range(24, 40) for y in range(28, 50)]
-        assert sum(min(p) > 150 for p in car) > 15
+        assert sum(min(p) > 150 for p in car) > 5
         colors = set(img.getdata())
         assert render_mod.HUD_BG in colors
         assert len(colors) > 20
@@ -818,3 +818,63 @@ class TestTrafficRealism:
             tr.start_trip()
         assert wave.call_args.kwargs["skip_near"] is None
         assert wave.call_args.args[0][0] is tr.ego.edge
+
+
+# --- ego car and night look (part B) ------------------------------------------------------
+
+class TestNightLook:
+    def _scene(self, block, v=8.0, accel=0.0):
+        tr = solo(block, edge_between(block, 0, 1), s=20.0, v=v, route=[edge_between(block, 1, 2)])
+        tr.ego.accel = accel
+        return tr, Camera(*tr.ego.pose())
+
+    def test_brake_lights_glow_when_stopping(self, block):
+        r = Renderer(block)
+        tr, cam = self._scene(block, v=8.0)
+        bright = (255, 40, 30)
+        assert bright not in set(r.render(tr, cam, hour=12, hud=False).getdata())
+        tr.ego.accel = -3.0
+        assert bright in set(r.render(tr, cam, hour=12, hud=False).getdata())
+
+    def test_ego_has_a_glass_cabin_over_a_white_body(self, block):
+        tr, cam = self._scene(block)
+        img = Renderer(block).render(tr, cam, hour=12, hud=False)
+        car = [img.getpixel((x, y)) for x in range(24, 40) for y in range(30, 52)]
+        assert sum(min(p) > 150 for p in car) > 5
+        assert sum(max(p) < 60 and p[2] >= p[0] for p in car) > 4
+
+    def test_headlights_light_the_road_at_night(self, block):
+        tr, cam = self._scene(block)
+        r = Renderer(block)
+        lit = r.render(tr, cam, hour=23, hud=False)
+        with patch.object(Renderer, "_night", staticmethod(lambda pal: 0.0)):
+            dark = r.render(tr, cam, hour=23, hud=False)
+
+        def road(img):
+            return sum(sum(img.getpixel((x, y))) for x in range(20, 44) for y in range(26, 34))
+        assert road(lit) > road(dark) * 1.1
+
+    def test_street_lamps_from_osm_and_lit_ways(self):
+        data = block_data()
+        data["lamps"] = [100 * 2, 8 * 2]
+        w = World(data)
+        e = edge_between(w, 0, 1)
+        e.flags |= world_mod.EDGE_LIT
+        e.twin.flags |= world_mod.EDGE_LIT
+        lamps = Renderer(w).lamps
+        assert (100, 8) in [tuple(p) for p in lamps.tolist()]
+        along = [p for p in lamps.tolist() if 0 <= p[0] <= 200 and abs(p[1]) < 10]
+        assert len(along) >= 4
+        assert all(math.dist(p, (100, 8)) >= 15 or tuple(p) == (100, 8) for p in along)
+        tr = solo(w, e, s=10.0, route=[edge_between(w, 1, 2)])
+        img = Renderer(w).render(tr, Camera(*tr.ego.pose()), hour=23, hud=False)
+        assert render_mod.LAMP_RGB in set(img.getdata())
+
+    def test_windows_glow_at_night_not_by_day(self, block):
+        tr, cam = self._scene(block)
+        r = Renderer(block)
+
+        def warm(img):
+            return sum(p[0] > 120 and p[0] > p[2] + 50 for p in img.getdata())
+        assert warm(r.render(tr, cam, hour=23, hud=False)) > 5
+        assert warm(r.render(tr, cam, hour=12, hud=False)) < warm(r.render(tr, cam, hour=23, hud=False))
