@@ -935,3 +935,70 @@ class TestStreets:
         assert len(day) == floors * int(20.0 / render_mod.WINDOW)
         far = r._stripes(b, cam_r, cam_d, cam_v, 0.0, 40.0, 200.0, (150, 140, 130), palette(12), 20.0, 0)
         assert len(far) < len(day)
+
+
+# --- HUD (part D) -------------------------------------------------------------------------
+
+class TestHud:
+    def test_distance_labels_read_like_us_road_signs(self):
+        assert render_mod.distance_label(10) == "50FT"
+        assert render_mod.distance_label(100) == "350FT"
+        assert render_mod.distance_label(161) == "0.1MI"
+        assert render_mod.distance_label(800) == "0.5MI"
+
+    def test_next_turn_names_the_street_and_direction(self, block):
+        data = block_data()
+        data["names"] = ["", "EAST STREET", "CONGRESS AVENUE", "LAVACA STREET"]
+        data["edges"][0][6] = 1
+        data["edges"][1][6] = 1
+        data["edges"][6][6] = 3
+        w = World(data)
+        tr = solo(w, edge_between(w, 0, 1), s=50.0, route=[edge_between(w, 1, 2)])
+        assert render_mod.next_turn(tr.ego) is None
+        tr.ego.route = [edge_between(w, 1, 4)]
+        kind, metres, street = render_mod.next_turn(tr.ego)
+        assert kind == TURN_LEFT and metres == pytest.approx(150) and street == "LAVACA ST"
+        assert render_mod.next_turn(tr.ego, limit=100) is None
+
+    def test_speed_slot_keeps_mph_in_place(self, block):
+        tr = solo(block, edge_between(block, 0, 1), s=10.0, route=[edge_between(block, 1, 2)])
+        tr.destination = "CONVENTION CTR"
+        r = Renderer(block)
+        cam = Camera(*tr.ego.pose())
+        slots = []
+        for mph in (5, 25):
+            tr.ego.v = mph * 0.44704
+            img = r.render(tr, cam, hour=12)
+            slots.append([img.getpixel((x, 3)) for x in range(10, 22)])
+        assert slots[0] == slots[1]
+        assert render_mod.HUD_DIM in slots[0]
+
+    def test_long_names_scroll_inside_their_box(self):
+        long = "SOUTH CONGRESS AVENUE BRIDGE"
+        frames = []
+        for t in (0.0, 2.0, 3.0):
+            img = Image.new("RGB", (64, 7), (0, 0, 0))
+            render_mod._marquee(img, long, 10, 40, 1, (255, 255, 255), t)
+            frames.append(img)
+        assert frames[0].tobytes() != frames[1].tobytes() != frames[2].tobytes()
+        for img in frames:
+            assert all(img.getpixel((x, y)) == (0, 0, 0) for x in list(range(10)) + list(range(40, 64)) for y in range(7))
+        still = []
+        for t in (0.0, 9.0):
+            img = Image.new("RGB", (64, 7), (0, 0, 0))
+            render_mod._marquee(img, "5TH ST", 0, 64, 1, (255, 255, 255), t)
+            still.append(img.tobytes())
+        assert still[0] == still[1]
+
+    def test_hud_shows_turn_arrow_and_distance(self):
+        data = block_data()
+        data["names"] = ["", "EAST STREET", "LAVACA STREET"]
+        data["edges"][0][6] = 1
+        data["edges"][6][6] = 2
+        w = World(data)
+        tr = solo(w, edge_between(w, 0, 1), s=120.0, route=[edge_between(w, 1, 4)])
+        tr.t = 5.0
+        img = Renderer(w).render(tr, Camera(*tr.ego.pose()), hour=12)
+        arrow = [img.getpixel((1 + x, 58 + y)) for x in range(5) for y in range(5)]
+        assert arrow.count(render_mod.PATH) == sum(r.count("1") for r in render_mod.ARROW[TURN_LEFT])
+        assert render_mod.HUD_TEXT in set(img.crop((7, 57, 30, 64)).getdata())
