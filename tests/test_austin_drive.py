@@ -765,7 +765,7 @@ class TestTrafficRealism:
             fwd = (x - ex) * math.cos(eh) + (y - ey) * math.sin(eh)
             side = abs((x - ex) * math.sin(eh) - (y - ey) * math.cos(eh))
             assert not (dist < NPC_HIDDEN and fwd > -15 and side < fwd * 0.9 + 15)
-            assert npc.lane in npc.edge.general_lanes()
+            assert npc.bus or npc.lane in npc.edge.general_lanes()
             for other in made[:i]:
                 ox, oy, _ = other.pose()
                 assert math.hypot(x - ox, y - oy) >= SPAWN_CLEAR
@@ -1002,3 +1002,145 @@ class TestHud:
         arrow = [img.getpixel((1 + x, 58 + y)) for x in range(5) for y in range(5)]
         assert arrow.count(render_mod.PATH) == sum(r.count("1") for r in render_mod.ARROW[TURN_LEFT])
         assert render_mod.HUD_TEXT in set(img.crop((7, 57, 30, 64)).getdata())
+
+
+class TestStreetLife:
+    def _walker(self, w, u=0.0, walking=True, color=(180, 90, 200)):
+        p = sim_mod.Pedestrian(w.crosswalks[0], 1, color, __import__("random").Random(1))
+        p.u, p.walking, p.along = u, walking, 0.0
+        return p
+
+    def test_foot_traffic_follows_the_hour(self, austin):
+        assert sim_mod.walkers(austin, 4) < sim_mod.walkers(austin, 17) <= sim_mod.PED_MAX
+        assert Traffic(austin, seed=1, hour=17).ped_count == sim_mod.walkers(austin, 17)
+        assert Traffic(austin, seed=1, npc_count=3).ped_count == 0
+
+    def test_walkers_wait_for_the_walk_signal(self):
+        data = block_data()
+        data["crossings"] = [[195 * 2, 0, 1, 0]]
+        w = World(data)
+        cw = w.crosswalks[0]
+        assert cw.controller is not None
+        tr = solo(w, edge_between(w, 3, 4), s=50.0)
+        p = self._walker(w, u=cw.width / 2 + sim_mod.PED_KERB, walking=False)
+        group = cw.controller.group(cw.heading)
+        states = set()
+        for k in range(int(CYCLE * 2)):
+            tr.t = k * 1.0
+            states.add((tr._may_cross(p, []), cw.controller.walk(group, tr.t)))
+        assert states == {(True, True), (False, False)}
+
+    def test_cars_stop_for_someone_in_the_crossing(self):
+        data = block_data(signal=False)
+        data["crossings"] = [[100 * 2, 0, 2, 0]]
+        w = World(data)
+        tr = solo(w, edge_between(w, 0, 1), s=40.0, v=10.0, route=[edge_between(w, 1, 2)])
+        p = self._walker(w, u=w.crosswalks[0].width / 2)
+        tr.peds = [p]
+        (cross_s, _cw), = tr.crossings[tr.ego.edge.id]
+        reasons = set()
+        while not p.done:
+            tr.step(0.05)
+            reasons.add(tr.ego.reason)
+            if p.on_road():
+                assert tr.ego.s + CAR_LENGTH / 2 < cross_s
+        assert "PED" in reasons
+        for _ in range(200):
+            tr.step(0.05)
+        assert tr.ego.edge is not edge_between(w, 0, 1) or tr.ego.s > cross_s
+
+    def test_walkers_never_step_in_front_of_a_close_car(self):
+        data = block_data(signal=False)
+        data["crossings"] = [[100 * 2, 0, 2, 0]]
+        w = World(data)
+        tr = solo(w, edge_between(w, 0, 1), s=85.0, v=12.0, route=[edge_between(w, 1, 2)])
+        p = self._walker(w, u=w.crosswalks[0].width / 2 + sim_mod.PED_KERB, walking=False)
+        poses = [(v, v.pose()) for v in tr.vehicles]
+        assert not tr._may_cross(p, poses)
+        tr.ego.edge, tr.ego.s = edge_between(w, 3, 4), 50.0
+        assert tr._may_cross(p, [(v, v.pose()) for v in tr.vehicles])
+
+    def test_crossing_tagged_on_a_junction_moves_out_of_the_cross_street(self):
+        data = block_data(signal=False)
+        data["crossings"] = [[200 * 2, 0, 2, 0]]
+        w = World(data)
+        cw, = w.crosswalks
+        assert abs(abs(cw.x - 200) - (world_mod.LANE_WIDTH + 2.0)) < 0.01
+        tr = solo(w, edge_between(w, 4, 5), s=100.0)
+        north = edge_between(w, 1, 4), edge_between(w, 4, 1)
+        assert not any(tr.crossings.get(e.id) for e in north)
+        assert tr.crossings[cw.edge.id] and tr.crossings[cw.edge.twin.id]
+
+    def test_no_car_appears_in_front_of_someone_stepping_off_the_kerb(self):
+        data = block_data(signal=False)
+        data["crossings"] = [[100 * 2, 0, 2, 0]]
+        w = World(data)
+        tr = solo(w, edge_between(w, 4, 5), s=100.0)
+        p = self._walker(w, u=w.crosswalks[0].width / 2 + 0.5)
+        assert not p.on_road()
+        tr.peds = [p]
+        car = sim_mod.Vehicle(edge_between(w, 0, 1), 90.0, 0, 10.0, (200, 200, 200), tr.rng)
+        assert tr._near_walker(car, *car.pose()[:2])
+
+    def test_bus_dwells_at_the_osm_stop_then_leaves(self):
+        data = block_data(signal=False)
+        data["bus_stops"] = [100 * 2, -6 * 2]
+        w = World(data)
+        tr = solo(w, edge_between(w, 4, 5), s=100.0)
+        edge = edge_between(w, 0, 1)
+        assert [round(s) for s in tr.stops[edge.id]] == [100]
+        bus = sim_mod.Bus(edge, 40.0, 0, 8.0, (236, 236, 240), tr.rng)
+        bus.route = [edge_between(w, 1, 2)]
+        tr.npcs = [bus]
+        reasons, held = set(), 0.0
+        for _ in range(int(40 / 0.05)):
+            tr.step(0.05)
+            reasons.add(bus.reason)
+            if bus.edge is edge and abs(bus.s + bus.length / 2 - 100 - sim_mod.BUS_DOOR) < 1.5 and bus.v < 0.3:
+                held += 0.05
+        assert "BUS" in reasons
+        assert held >= sim_mod.BUS_DWELL - 0.5
+        assert bus.edge is not edge
+
+    def test_scooters_keep_to_scooter_speed(self):
+        block = World(block_data(signal=False))
+        tr = solo(block, edge_between(block, 4, 5), s=100.0)
+        edge = edge_between(block, 0, 1)
+        assert edge.speed > sim_mod.SCOOTER_SPEED
+        sc = sim_mod.Scooter(edge, 5.0, 0, 0.0, (60, 200, 90), tr.rng)
+        sc.route = [edge_between(block, 1, 2)]
+        tr.npcs = [sc]
+        top = 0.0
+        for _ in range(int(12 / 0.05)):
+            tr.step(0.05)
+            top = max(top, sc.v)
+        assert sim_mod.SCOOTER_SPEED - 0.5 < top <= sim_mod.SCOOTER_SPEED + 0.01
+
+    def test_walkers_and_buses_are_drawn(self):
+        data = block_data(signal=False, buildings=False)
+        data["crossings"] = [[100 * 2, 0, 2, 0]]
+        w = World(data)
+        r = Renderer(w)
+        tr = solo(w, edge_between(w, 0, 1), s=80.0, v=8.0, route=[edge_between(w, 1, 2)])
+        cam = Camera(*tr.ego.pose())
+
+        def purple():
+            img = r.render(tr, cam, hour=12, hud=False)
+            return sum(p[0] > 140 and p[2] > 150 and p[1] < 120 for p in img.getdata())
+        assert purple() == 0
+        tr.peds = [self._walker(w, u=-2.0)]
+        assert purple() > 0
+        tr.peds = []
+
+        tr.npcs = []
+        empty = r.render(tr, cam, hour=12, hud=False)
+
+        def drawn(kind):
+            npc = kind(edge_between(w, 0, 1), 110.0, 0, 8.0, (236, 236, 240), tr.rng)
+            npc.route = [edge_between(w, 1, 2)]
+            tr.npcs = [npc]
+            img = r.render(tr, cam, hour=12, hud=False)
+            rows = [y for y in range(64) for x in range(64) if img.getpixel((x, y)) != empty.getpixel((x, y))]
+            return len(rows), min(rows)
+        (bus_px, bus_top), (car_px, car_top) = drawn(sim_mod.Bus), drawn(Vehicle)
+        assert bus_px > car_px * 2 and bus_top < car_top
