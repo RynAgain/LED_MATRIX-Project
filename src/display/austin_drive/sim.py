@@ -30,6 +30,20 @@ CLAIM_STALL = 1.0
 SHORT_EDGE = 60.0
 WAVE_SPEED = 11.0
 WAVE_EVERY = 12.0
+BUS_LENGTH = 12.2
+BUS_SHARE = 0.08
+BUS_STOP_SNAP = 14.0
+BUS_DWELL = 8.0
+BUS_DOOR = 1.5
+SCOOTER_LENGTH = 1.3
+SCOOTER_SHARE = 0.08
+SCOOTER_SPEED = 6.7
+PED_MIN, PED_MAX = 4, 22
+PED_RADIUS = 160.0
+PED_SPEED = 1.35
+PED_KERB = 1.2
+PED_GAP = 30.0
+CROSS_BACK = 2.5
 
 
 def turn_speed(inc, out, cap):
@@ -97,8 +111,10 @@ def _entry_lane(inc, out, lane, after, bus):
 
 
 class Vehicle:
+    kind = "car"
     length = CAR_LENGTH
     bus = False
+    top_speed = None
 
     def __init__(self, edge, s, lane, v, color, rng):
         self.edge, self.s, self.v = edge, s, v
@@ -115,6 +131,8 @@ class Vehicle:
         self.still = 0.0
         self.accel = 0.0
         self.reason = ""
+        self.dwell = 0.0
+        self.served = set()
 
     # --- geometry ---
 
@@ -171,6 +189,8 @@ class Vehicle:
             want = lane if tl is None else tl
         elif lane in edge.bus and not self.bus:
             want = min(edge.general_lanes(), key=lambda k: abs(k - lane))
+        elif self.bus and edge.bus and lane not in edge.bus:
+            want = min(edge.bus, key=lambda k: abs(k - lane))
         if want == lane:
             return lane
         return lane + (1 if want > lane else -1)
@@ -197,6 +217,42 @@ class Vehicle:
         return True
 
 
+class Bus(Vehicle):
+    """A city bus: long, uses bus lanes and dwells at real OSM bus stops."""
+    kind = "bus"
+    length = BUS_LENGTH
+    bus = True
+
+
+class Scooter(Vehicle):
+    """A dockless e-scooter riding in the kerb lane."""
+    kind = "scooter"
+    length = SCOOTER_LENGTH
+    top_speed = SCOOTER_SPEED
+
+
+class Pedestrian:
+    """Someone waiting at, or walking over, a real OSM crossing."""
+
+    def __init__(self, crosswalk, side, color, rng):
+        self.crosswalk = crosswalk
+        self.side = side
+        self.u = side * (crosswalk.width / 2 + PED_KERB)
+        self.along = rng.uniform(-1.0, 1.0)
+        self.color = color
+        self.walking = False
+        self.done = False
+        self.speed = PED_SPEED * rng.uniform(0.8, 1.2)
+
+    def on_road(self):
+        return self.walking and abs(self.u) < self.crosswalk.width / 2 + 0.3
+
+    def pose(self):
+        cw = self.crosswalk
+        ch, sh = math.cos(cw.heading), math.sin(cw.heading)
+        return cw.x + sh * self.u + ch * self.along, cw.y - ch * self.u + sh * self.along
+
+
 def merge_zone(veh):
     """Claim a merge early enough to still stop if someone else holds it."""
     return max(MERGE_ZONE, veh.v * veh.v / (2 * BRAKE) + 4.0)
@@ -205,6 +261,11 @@ def merge_zone(veh):
 def density(world, hour, weekend=False):
     """NPC count for the hour, scaled by the City of Austin radar volume profile."""
     return int(round(NPC_MIN + (NPC_MAX - NPC_MIN) * traffic_level(world, hour, weekend)))
+
+
+def walkers(world, hour, weekend=False):
+    """Pedestrians near the car; the same volume profile stands in for foot traffic."""
+    return int(round(PED_MIN + (PED_MAX - PED_MIN) * traffic_level(world, hour, weekend)))
 
 
 def idm(v, v0, gap, dv):
@@ -218,15 +279,51 @@ def idm(v, v0, gap, dv):
     return max(-9.0, ACCEL * (free - (star / gap) ** 2))
 
 
+def _cross_s(edge, a, b):
+    """Distance along *edge* where it first crosses segment a-b, or None."""
+    (ax, ay), (bx, by) = a, b
+    rx, ry = bx - ax, by - ay
+    for i, ((px, py), (qx, qy)) in enumerate(zip(edge.pts, edge.pts[1:])):
+        sx, sy = qx - px, qy - py
+        den = rx * sy - ry * sx
+        if abs(den) < 1e-9:
+            continue
+        u = ((px - ax) * sy - (py - ay) * sx) / den
+        w = ((px - ax) * ry - (py - ay) * rx) / den
+        if 0.0 <= u <= 1.0 and 0.0 <= w <= 1.0:
+            return edge.cum[i] + math.hypot(sx, sy) * w
+    return None
+
+
+def _project_side(edge, x, y):
+    """(s, distance) of (x, y) onto *edge* if it lies on the right (kerb) side, else (s, None)."""
+    best = (0.0, None, 1e18)
+    for i, ((ax, ay), (bx, by)) in enumerate(zip(edge.pts, edge.pts[1:])):
+        dx, dy = bx - ax, by - ay
+        seg = dx * dx + dy * dy or 1.0
+        u = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / seg))
+        px, py = ax + dx * u, ay + dy * u
+        d = math.hypot(x - px, y - py)
+        if d < best[2]:
+            right = (x - ax) * dy - (y - ay) * dx > 0
+            best = (edge.cum[i] + math.sqrt(seg) * u, d if right else None, d)
+    return best[0], best[1]
+
+
 class Traffic:
     def __init__(self, world, seed=None, npc_count=None, hour=13.0, weekend=False):
         self.world = world
+        world.reset_timing()
         self.rng = random.Random(seed)
         self.t = 0.0
         self.auto_count = npc_count is None
         if npc_count is None:
             npc_count = density(world, hour, weekend)
         self.npc_count = npc_count
+        self.ped_count = walkers(world, hour, weekend) if self.auto_count else 0
+        self.peds = []
+        self._index_crossings()
+        self._index_stops()
         self.next_wave = 0.0
         self.destination = None
         self.arrived_at = -99.0
@@ -245,7 +342,35 @@ class Traffic:
         """Follow the City radar volume profile unless a fixed count was asked for."""
         if self.auto_count:
             self.npc_count = density(self.world, hour, weekend)
+            self.ped_count = walkers(self.world, hour, weekend)
 
+    def _index_crossings(self):
+        """Crossings by every edge whose lane runs through the walking line: {edge id: [(s, crosswalk)]}.
+
+        Turn links and slip lanes near a junction cross the same strip as the snapped edge.
+        """
+        self.crossings = {}
+        for cw in self.world.crosswalks:
+            reach = cw.width / 2 + PED_KERB
+            nx, ny = -math.sin(cw.heading), math.cos(cw.heading)
+            a = (cw.x - nx * reach, cw.y - ny * reach)
+            b = (cw.x + nx * reach, cw.y + ny * reach)
+            for e in self.world.edge_grid.query(cw.x, cw.y, reach):
+                s = _cross_s(e, a, b)
+                if s is not None:
+                    self.crossings.setdefault(e.id, []).append((s, cw))
+
+    def _index_stops(self):
+        """OSM bus stops snapped to the kerb side of the edge they serve: {edge id: [s]}."""
+        self.stops = {}
+        for x, y in self.world.bus_stops:
+            best = None
+            for e in self.world.edge_grid.query(x, y, BUS_STOP_SNAP):
+                s, d = _project_side(e, x, y)
+                if d is not None and d < BUS_STOP_SNAP and (best is None or d < best[2]):
+                    best = (e, s, d)
+            if best is not None and 0 < best[1] < best[0].length:
+                self.stops.setdefault(best[0].id, []).append(best[1])
     @property
     def vehicles(self):
         return [self.ego] + self.npcs
@@ -308,7 +433,14 @@ class Traffic:
             edge = rng.choice(candidates)
             s = rng.uniform(0, edge.length)
             lane = rng.choice(edge.general_lanes())
-            npc = Vehicle(edge, s, lane, edge.speed * 0.6, (0, 0, 0), rng)
+            roll = rng.random()
+            if roll < BUS_SHARE and edge.cls not in ("residential", "service") and not edge.cls.endswith("_link"):
+                kind, lane = Bus, (edge.bus[-1] if edge.bus else edge.lanes - 1)
+            elif roll < BUS_SHARE + SCOOTER_SHARE and edge.speed < 16:
+                kind, lane = Scooter, edge.lanes - 1
+            else:
+                kind = Vehicle
+            npc = kind(edge, s, lane, edge.speed * 0.6, (0, 0, 0), rng)
             x, y, _ = npc.pose()
             dist = math.hypot(x - ex, y - ey)
             if not rmin <= dist <= rmax:
@@ -319,10 +451,17 @@ class Traffic:
                 continue
             if any(math.hypot(x - px, y - py) < SPAWN_CLEAR for px, py in poses):
                 continue
-            if any(o.edge is edge and o.lane == lane and abs(o.s - s) < CAR_LENGTH * 3 for o in others):
+            if any(o.edge is edge and o.lane == lane and abs(o.s - s) < (o.length + npc.length) * 1.5 for o in others):
                 continue
-            npc.color = rng.choice([(200, 40, 40), (40, 90, 200), (220, 220, 220), (60, 60, 70),
-                                    (200, 160, 40), (90, 160, 90), (150, 150, 160)])
+            if self._near_walker(npc, x, y):
+                continue
+            if kind is Bus:
+                npc.color = (236, 236, 240)
+            elif kind is Scooter:
+                npc.color = rng.choice([(60, 200, 90), (230, 230, 230), (240, 90, 40)])
+            else:
+                npc.color = rng.choice([(200, 40, 40), (40, 90, 200), (220, 220, 220), (60, 60, 70),
+                                        (200, 160, 40), (90, 160, 90), (150, 150, 160)])
             npc.route = self._random_continuation(edge, 3)
             return npc
         return None
@@ -395,14 +534,45 @@ class Traffic:
                     best = (gap, o.v)
         return best
 
+    def _bus_stop(self, veh):
+        """How far the bus can roll before its front door reaches the next unserved stop, or None."""
+        front = veh.s + veh.length / 2
+        for s in sorted(self.stops.get(veh.edge.id, ())):
+            key = (veh.edge.id, s)
+            ahead = s + BUS_DOOR - front
+            if key in veh.served or ahead < -1.0:
+                continue
+            if ahead < 1.0 and veh.v < 0.3:
+                if veh.dwell >= BUS_DWELL:
+                    veh.served.add(key)
+                    veh.dwell = 0.0
+                    continue
+                return 0.05
+            return max(0.05, ahead)
+        return None
+
+    def _crossing_line(self, e, dist, veh):
+        """Distance to stop before a crossing on *e* where someone is walking, or None."""
+        for s, cw in self.crossings.get(e.id, ()):
+            line = dist + s - CROSS_BACK - veh.length / 2
+            if line < -0.5 or line > LOOKAHEAD:
+                continue
+            if any(p.crosswalk is cw and p.walking for p in self.peds):
+                return max(line, 0.05)
+        return None
+
     def _stop_line(self, veh):
-        """Distance to where *veh* must stop (signal or stop sign), or None."""
+        """Distance to where *veh* must stop (signal, stop sign or walker), or None."""
         world = self.world
         dist = -veh.s
         path = [veh.edge] + veh.route
         for e in path:
             if dist > LOOKAHEAD:
                 break
+            walk = self._crossing_line(e, dist, veh) if self.peds else None
+            if walk is not None:
+                veh.reason = "PED"
+                return walk
             node = e.b
             to_line = dist + e.length - STOP_BACK
             inside = node.signal and e.a.controller is not None and e.a.controller == node.controller
@@ -536,7 +706,7 @@ class Traffic:
 
     def _accel(self, veh, by_edge):
         veh.reason = ""
-        v0 = veh.edge.speed
+        v0 = veh.edge.speed if veh.top_speed is None else min(veh.edge.speed, veh.top_speed)
         nxt = veh.route[0] if veh.route else None
         if nxt is not None:
             d_end = veh.edge.length - veh.s
@@ -546,6 +716,11 @@ class Traffic:
             v0 = min(v0, math.sqrt(2 * 1.5 * max(0.0, veh.edge.length - veh.s)))
         gap, lead_v = self._lead_gap(veh, by_edge)
         line = self._stop_line(veh)
+        if veh.bus:
+            stop = self._bus_stop(veh)
+            if stop is not None and (line is None or stop < line):
+                line = stop
+                veh.reason = "BUS"
         if nxt is not None and (line is None or line > veh.edge.length - veh.s):
             wait = self._merge_wait(veh, nxt, by_edge)
             if wait is not None:
@@ -573,6 +748,8 @@ class Traffic:
                 veh.lane = target
             if veh.reason == "STOP" and veh.v < 0.3:
                 veh.stop_wait += dt
+            if veh.reason == "BUS" and veh.v < 0.3:
+                veh.dwell += dt
             veh.advance(dt, a)
         ego = self.ego
         if len(ego.route) < 1:
@@ -606,6 +783,94 @@ class Traffic:
             if not npc:
                 break
             self.npcs.append(npc)
+        self._walk(dt)
+
+    # --- pedestrians ---
+
+    def _walk(self, dt):
+        ex, ey, _ = self.ego.pose()
+        keep = []
+        poses = None
+        for p in self.peds:
+            cw = p.crosswalk
+            if p.done or math.hypot(cw.x - ex, cw.y - ey) > PED_RADIUS:
+                continue
+            if not p.walking:
+                if poses is None:
+                    poses = [(v, v.pose()) for v in self.vehicles]
+                p.walking = self._may_cross(p, poses)
+            if p.walking:
+                p.u -= p.side * p.speed * dt
+                if p.u * p.side <= -(cw.width / 2 + PED_KERB):
+                    p.done = True
+            keep.append(p)
+        self.peds = keep
+        tries = 3
+        while len(self.peds) < self.ped_count and tries:
+            tries -= 1
+            p = self._spawn_ped()
+            if p:
+                self.peds.append(p)
+
+    def _near_walker(self, veh, x, y):
+        """A new car must not appear on, or too close to stop for, someone in the road."""
+        walking = [p for p in self.peds if p.walking]
+        if not walking:
+            return False
+        if any(math.dist(p.pose(), (x, y)) < PED_GAP for p in walking):
+            return True
+        line = self._crossing_line(veh.edge, -veh.s, veh)
+        return line is not None and line < veh.v * veh.v / (2 * BRAKE) + 5.0
+
+    def _may_cross(self, p, poses):
+        """Signal crossings follow the walk phase; others wait for a gap in the traffic.
+
+        Either way nobody steps out in front of a car that could not stop for them.
+        """
+        cw = p.crosswalk
+        ctrl = cw.controller
+        signal = ctrl is not None
+        if signal and not ctrl.walk(ctrl.group(cw.heading), self.t):
+            return False
+        for v, (x, y, h) in poses:
+            dx, dy = cw.x - x, cw.y - y
+            if abs(dx) > 60 or abs(dy) > 60:
+                continue
+            ahead = dx * math.cos(h) + dy * math.sin(h)
+            side = abs(dx * math.sin(h) - dy * math.cos(h))
+            reach = v.v * v.v / (2 * BRAKE) + 3.0 + v.length / 2
+            if not signal:
+                reach = max(reach, PED_GAP, v.v * 3.0)
+            if side < cw.width / 2 + 3.0 and -(v.length + 3.0) < ahead < reach:
+                return False
+            # Headings on short or curved edges can miss the strip, so also measure along the edge.
+            for cs, c in self.crossings.get(v.edge.id, ()):
+                if c is cw and -(v.length + 3.0) < cs - v.s < reach:
+                    return False
+            # Turning cars are not lined up with the crossing yet: measure along their route.
+            dist = v.edge.length - v.s
+            for e in v.route[:3]:
+                if dist > reach:
+                    break
+                for cs, c in self.crossings.get(e.id, ()):
+                    if c is cw and dist + cs < reach:
+                        return False
+                dist += e.length
+        return True
+
+    def _spawn_ped(self):
+        ex, ey, eh = self.ego.pose()
+        near = [cw for cw in self.world.crosswalks if abs(cw.x - ex) < PED_RADIUS and abs(cw.y - ey) < PED_RADIUS]
+        if not near:
+            return None
+        rng = self.rng
+        cw = rng.choice(near)
+        fwd = (cw.x - ex) * math.cos(eh) + (cw.y - ey) * math.sin(eh)
+        if math.hypot(cw.x - ex, cw.y - ey) < 25 and fwd > 0:
+            return None
+        shirt = rng.choice([(220, 60, 60), (60, 120, 220), (230, 200, 70), (240, 240, 240), (90, 170, 90),
+                            (180, 90, 200), (40, 40, 48)])
+        return Pedestrian(cw, rng.choice((-1, 1)), shirt, rng)
 
     def planned_path(self, length=140.0, step=4.0):
         """Lane-centre points the ego car is about to drive, for the path ribbon."""

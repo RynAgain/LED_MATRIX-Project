@@ -23,6 +23,7 @@ SIGNAL_CLUSTER = 32.0
 CITY_MATCH = 45.0
 BEACON_SNAP = 12.0
 CROSSING_SNAP = 6.0
+JUNCTION_SNAP = 3.0
 TURN_LEFT, TURN_THROUGH, TURN_RIGHT = 1, 2, 4
 EDGE_SIDEWALK, EDGE_LIT, EDGE_CYCLE = 1, 2, 4
 
@@ -236,6 +237,28 @@ def _ring(flat, q):
     return [(flat[i] / q, flat[i + 1] / q) for i in range(0, len(flat), 2)]
 
 
+def _junction_inset(e, s):
+    """Signed shift along *e* moving a crossing tagged on a junction node out of the cross street."""
+    at_start = s < e.length / 2
+    gap = s if at_start else e.length - s
+    if gap > JUNCTION_SNAP:
+        return 0.0
+    node = e.a if at_start else e.b
+    h = e.sample(s)[2]
+    cross = 0.0
+    for o in node.outs + node.ins:
+        if o is e or o is e.twin:
+            continue
+        if abs(math.sin(o.sample(0 if o.a is node else o.length)[2] - h)) < 0.5:
+            continue
+        cross = max(cross, (o.lanes + (o.twin.lanes if o.twin is not None else 0)) * LANE_WIDTH)
+    if not cross:
+        return 0.0
+    want = min(cross / 2 + 2.0, e.length / 2)
+    shift = max(0.0, want - gap)
+    return shift if at_start else -shift
+
+
 def _bbox(pts, pad=0.0):
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
@@ -382,6 +405,12 @@ class World:
             c.offset = (-along / PROGRESSION_SPEED) % c.cycle
             if c.phb:
                 c.offset = (c.id * 37.0) % PHB_PERIOD
+        self.base_offsets = [c.offset for c in self.controllers]
+
+    def reset_timing(self):
+        """Undo green_wave retiming: the cached world is shared by every drive."""
+        for c, offset in zip(self.controllers, self.base_offsets):
+            c.offset = offset
 
     def _crosswalks(self, rows, q):
         out = []
@@ -397,6 +426,11 @@ class World:
             if best is None:
                 continue
             e, s, _d = best
+            h = e.sample(s)[2]
+            inset = _junction_inset(e, s)
+            if inset:
+                x, y = x + math.cos(h) * inset, y + math.sin(h) * inset
+                s += inset
             width = (e.lanes + (e.twin.lanes if e.twin is not None else 0)) * LANE_WIDTH + 1.0
             near = [n for n in self.signal_grid.query(x, y, SIGNAL_CLUSTER) if math.dist((n.x, n.y), (x, y)) < SIGNAL_CLUSTER]
             ctrl = self.controllers[near[0].controller] if kind == 1 and near else None

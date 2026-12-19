@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src.display._fonts import _draw_tiny, _tiny_width
-from src.display.austin_drive.sim import CAR_LENGTH, turn_kind
+from src.display.austin_drive.sim import turn_kind
 from src.display.austin_drive.world import (EDGE_LIT, EDGE_SIDEWALK, LANE_WIDTH, TURN_LEFT, TURN_THROUGH, Grid,
                                             _offset_polyline)
 
@@ -55,6 +55,18 @@ TREE_TRUNK = 2.6
 TREE_TOP = 4.6
 TREE_RADIUS = 2.2
 WINDOW_VIEW = 110.0
+BUS_WIDTH = 2.55
+BUS_HEIGHT = 3.1
+BUS_GLASS = (1.55, 2.6)
+SCOOTER_WIDTH = 0.5
+RIDER_WIDTH = 0.45
+RIDER_TOP = 1.75
+PED_HEIGHT = 1.7
+PED_VIEW = 90.0
+SKIN = (196, 150, 118)
+STOP_VIEW = 90.0
+STOP_POLE = 2.6
+STOP_SIGN = (40, 110, 200)
 HIGHWAYS = ("motorway", "trunk", "motorway_link", "trunk_link")
 
 KIND_COLORS = {
@@ -278,6 +290,12 @@ def _in_view(cam, pts, radius, max_dist):
     return (fwd > -radius) & (side < fwd * 0.85 + radius + 2) & (dist < max_dist + radius), dist
 
 
+def _ring(x, y, h, back, front, half):
+    ch, sh = math.cos(h), math.sin(h)
+    return [(x + ch * fx - sh * fy, y + sh * fx + ch * fy)
+            for fx, fy in ((front, -half), (front, half), (back, half), (back, -half))]
+
+
 def _fog_np(rgb, dist, pal):
     k = (np.minimum(1.0, dist / VIEW) ** 1.4 * 0.8)[:, None]
     return (rgb + (np.array(pal["sky_low"], dtype=float) - rgb) * k).astype(int)
@@ -379,6 +397,7 @@ class Renderer:
         self.c_mid = self.c_quad.mean(axis=1)
         self.c_rad = np.full(len(stripes), CROSS_DEPTH / 2 + 0.5)
         self.trees = np.array(self.world.trees, dtype=float).reshape(-1, 2)
+        self.bus_stops = np.array(self.world.bus_stops, dtype=float).reshape(-1, 2)
 
     def _build_marks(self):
         segs = []
@@ -606,8 +625,17 @@ class Renderer:
         for veh in traffic.vehicles:
             x, y, h = veh.pose()
             dist = math.hypot(x - cam.x, y - cam.y)
-            if dist < CAR_VIEW and self._visible(cam, x, y, CAR_LENGTH):
-                others.append((dist, "car", (veh, x, y, h, veh is lead)))
+            if dist < CAR_VIEW and self._visible(cam, x, y, veh.length):
+                others.append((dist, veh.kind, (veh, x, y, h, veh is lead)))
+        for p in getattr(traffic, "peds", ()):
+            x, y = p.pose()
+            dist = math.hypot(x - cam.x, y - cam.y)
+            if dist < PED_VIEW and self._visible(cam, x, y, 1.0):
+                others.append((dist, "ped", (p, x, y)))
+        if len(self.bus_stops):
+            keep, dist = _in_view(cam, self.bus_stops, 1.0, STOP_VIEW)
+            for (x, y), ds in zip(self.bus_stops[keep].tolist(), dist[keep].tolist()):
+                others.append((ds, "stop", (x, y)))
         for node in self.world.signal_grid.query(cam.x + cam.ch * SIGNAL_VIEW * 0.5,
                                                  cam.y + cam.sh * SIGNAL_VIEW * 0.5, SIGNAL_VIEW * 0.6):
             if not node.ins:
@@ -633,6 +661,14 @@ class Renderer:
                 dist, kind, obj = nxt
                 if kind == "car":
                     self._car(draw, cam, *obj, dist, pal)
+                elif kind == "bus":
+                    self._bus(draw, cam, *obj, dist, pal)
+                elif kind == "scooter":
+                    self._scooter(draw, cam, *obj, dist, pal)
+                elif kind == "ped":
+                    self._person(draw, cam, *obj, dist, pal)
+                elif kind == "stop":
+                    self._bus_stop(draw, cam, *obj, dist, pal)
                 elif kind == "lamp":
                     self._lamp(draw, cam, *obj, dist, pal)
                 elif kind == "tree":
@@ -813,6 +849,76 @@ class Renderer:
         if len(roof) >= 3:
             color = glass if is_ego else tuple(int(c * 0.85 * light) for c in base)
             draw.polygon(roof, fill=self._fog(color, dist, pal), outline=outline)
+
+    def _bus(self, draw, cam, veh, x, y, h, is_lead, dist, pal):
+        """A tall white box with a dark window band down both sides."""
+        body = _ring(x, y, h, -veh.length / 2, veh.length / 2, BUS_WIDTH / 2)
+        light = max(pal["light"], 0.55)
+        outline = LEAD if is_lead else None
+        braking = veh.accel < -0.8 or veh.v < 0.3
+        night = pal["windows"]
+        for i, poly, lam in self._frustum(cam, body, body, 0.3, BUS_HEIGHT):
+            color = tuple(int(c * (0.55 + 0.45 * lam) * light) for c in veh.color)
+            draw.polygon(poly, fill=self._fog(color, dist, pal), outline=outline)
+            if i == 2:
+                self._tail_lights(draw, cam, body[2], body[3], dist, night, braking)
+            elif i == 0 and night:
+                self._head_lights(draw, cam, body[0], body[1])
+        glass = (150, 140, 90) if night else GLASS
+        for _i, poly, lam in self._frustum(cam, body, body, *BUS_GLASS):
+            draw.polygon(poly, fill=self._fog(tuple(int(c * (0.7 + 0.3 * lam)) for c in glass), dist, pal))
+        roof = clip_project([cam.to_cam(px, py, BUS_HEIGHT) for px, py in body])
+        if len(roof) >= 3:
+            draw.polygon(roof, fill=self._fog(tuple(int(c * 0.8 * light) for c in veh.color), dist, pal),
+                         outline=outline)
+
+    def _scooter(self, draw, cam, veh, x, y, h, is_lead, dist, pal):
+        """A low deck with a standing rider."""
+        deck = _ring(x, y, h, -veh.length / 2, veh.length / 2, SCOOTER_WIDTH / 2)
+        for _i, poly, lam in self._frustum(cam, deck, deck, 0.1, 0.3):
+            draw.polygon(poly, fill=self._fog(tuple(int(c * (0.5 + 0.5 * lam)) for c in (70, 72, 78)), dist, pal))
+        braking = veh.accel < -0.8 or veh.v < 0.3
+        if braking or pal["windows"]:
+            p = self._px(cam, x - math.cos(h) * veh.length / 2, y - math.sin(h) * veh.length / 2, 0.4)
+            if p:
+                draw.point(p, fill=(255, 40, 30) if braking else (180, 20, 14))
+        self._figure(draw, cam, x, y, 0.3, RIDER_TOP, RIDER_WIDTH, veh.color, dist, pal)
+
+    def _person(self, draw, cam, ped, x, y, dist, pal):
+        self._figure(draw, cam, x, y, 0.0, PED_HEIGHT, RIDER_WIDTH, ped.color, dist, pal)
+
+    def _figure(self, draw, cam, x, y, z0, z1, width, shirt, dist, pal):
+        """A camera-facing person: dark legs, a shirt, a head."""
+        foot = self._px(cam, x, y, z0)
+        top = self._px(cam, x, y, z1)
+        if not foot or not top:
+            return
+        light = max(pal["light"], 0.45)
+        half = max(0.0, FOCAL * width / max(cam.to_cam(x, y, z0)[1], NEAR) / 2 - 0.5)
+        span = foot[1] - top[1]
+        hip, neck = foot[1] - span * 0.47, top[1] + span * 0.13
+        legs = self._fog(tuple(int(c * light) for c in (40, 42, 56)), dist, pal)
+        body = self._fog(tuple(int(c * light) for c in shirt), dist, pal)
+        head = self._fog(tuple(int(c * light) for c in SKIN), dist, pal)
+        cx = (foot[0] + top[0]) / 2
+        if span < 2.0:
+            draw.line([foot, top], fill=body)
+            return
+        draw.rectangle([cx - half, hip, cx + half, foot[1]], fill=legs)
+        draw.rectangle([cx - half, neck, cx + half, hip], fill=body)
+        draw.rectangle([cx - half * 0.6, top[1], cx + half * 0.6, neck], fill=head)
+
+    def _bus_stop(self, draw, cam, x, y, dist, pal):
+        seg = _clip_segment(cam.to_cam(x, y, 0.0), cam.to_cam(x, y, STOP_POLE))
+        if not seg:
+            return
+        draw.line(seg, fill=self._fog((150, 150, 156), dist, pal))
+        hx, hy = seg[1]
+        sign = self._fog(tuple(int(c * max(pal["light"], 0.5)) for c in STOP_SIGN), dist, pal)
+        if dist < 40:
+            draw.rectangle([hx, hy, hx + 1, hy + 1], fill=sign)
+        else:
+            draw.point((hx, hy), fill=sign)
 
     def _frustum(self, cam, lo, hi, z0, z1):
         """Visible side faces (index, polygon, sun) of a box whose top ring may be inset."""
