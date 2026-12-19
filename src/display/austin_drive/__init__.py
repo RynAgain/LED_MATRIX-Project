@@ -25,25 +25,38 @@ def local_hour(now=None):
     return now.hour + now.minute / 60.0
 
 
+def is_weekend(now=None):
+    return (now or datetime.now()).weekday() >= 5
+
+
 class Drive:
     """Steps the traffic sim and renders frames; overview map after each new plan."""
 
     def __init__(self, world=None, seed=None, hour=None):
         self.world = world or world_mod.load()
-        self.traffic = Traffic(self.world, seed=seed)
+        self.hour = hour
+        self.traffic = Traffic(self.world, seed=seed, hour=self._hour(), weekend=is_weekend())
         self.renderer = Renderer(self.world)
         x, y, h = self.traffic.ego.pose()
         self.camera = Camera(x, y, h)
-        self.hour = hour
         self.overview_until = OVERVIEW_SECONDS
+        self._starting = True
         self._trips = self.traffic.trips
+
+    def _hour(self):
+        return self.hour if self.hour is not None else local_hour()
 
     def step(self, dt):
         traffic = self.traffic
+        traffic.set_hour(self._hour(), is_weekend())
         if traffic.t >= self.overview_until:
+            if self._starting:
+                self._starting = False
+                traffic.start_trip()
             traffic.step(dt)
         else:
             traffic.t += dt
+            self._starting = True
         if traffic.trips != self._trips:
             self._trips = traffic.trips
             self.overview_until = traffic.t + OVERVIEW_SECONDS + 3.0
@@ -51,7 +64,7 @@ class Drive:
         self.camera.update(x, y, h, dt)
 
     def frame(self):
-        hour = self.hour if self.hour is not None else local_hour()
+        hour = self._hour()
         traffic = self.traffic
         if self.overview_until - OVERVIEW_SECONDS <= traffic.t < self.overview_until:
             return self.renderer.overview(traffic, hour)

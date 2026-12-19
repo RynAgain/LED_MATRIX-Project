@@ -181,10 +181,11 @@ class Controller:
         return 0 if min(d, math.pi - d) < math.pi / 4 else 1
 
     def window(self, group):
-        """(start, green) of *group* within the cycle."""
+        """(start, green) of *group*'s vehicle green; each green follows its walk-only lead."""
+        lead = self.lead()
         if group == 0:
-            return 0.0, self.split
-        start = self.split + YELLOW + ALL_RED
+            return lead, self.split
+        start = lead + self.split + YELLOW + ALL_RED + lead
         return start, self.cycle - start - YELLOW - ALL_RED
 
     def state(self, group, t):
@@ -195,8 +196,6 @@ class Controller:
             return "red" if local < PHB_YELLOW + PHB_RED else "green"
         start, green = self.window(group)
         local = (t + self.offset - start) % self.cycle
-        if local < self.lead():
-            return "red"
         if local < green:
             return "green"
         return "yellow" if local < green + YELLOW else "red"
@@ -211,15 +210,16 @@ class Controller:
             local = (t + self.offset) % PHB_PERIOD
             return PHB_YELLOW + 1.0 <= local < PHB_YELLOW + PHB_RED - 4.0
         start, green = self.window(1 - road_group)
-        local = (t + self.offset - start) % self.cycle
-        return local < max(self.lead() + 5.0, green * 0.55)
+        lead = self.lead()
+        local = (t + self.offset - start + lead) % self.cycle
+        return local < max(lead + 5.0, lead + green * 0.5)
 
     def green_at(self, group, t):
         """Shift the offset so *group* turns green at time *t*."""
         if self.phb:
             return
         start, _green = self.window(group)
-        self.offset = (start + self.lead() - t) % self.cycle
+        self.offset = (start - t) % self.cycle
 
 
 class Crosswalk:
@@ -375,7 +375,7 @@ class World:
                         continue
                     g = c.group(e.end_heading)
                     weight[g] = max(weight[g], e.lanes * CLASS_WEIGHT.get(e.cls.replace("_link", ""), 0.8))
-            green = c.cycle - 2 * (YELLOW + ALL_RED)
+            green = c.cycle - 2 * (YELLOW + ALL_RED + c.lead())
             share = weight[0] / (weight[0] + weight[1]) if weight[0] + weight[1] else 0.5
             c.split = min(green - MIN_GREEN, max(MIN_GREEN, green * share))
             along = c.x * math.cos(c.axis) + c.y * math.sin(c.axis)

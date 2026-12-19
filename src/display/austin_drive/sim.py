@@ -1,9 +1,10 @@
 """Traffic on the downtown graph: one planned ego car plus wandering NPC cars."""
 
+import functools
 import math
 import random
 
-from src.display.austin_drive.world import angle_diff
+from src.display.austin_drive.world import TURN_LEFT, TURN_RIGHT, TURN_THROUGH, angle_diff, traffic_level
 
 CAR_LENGTH = 4.6
 ACCEL = 2.0
@@ -18,9 +19,17 @@ LANE_CHANGE_ZONE = 70.0
 CORNER = 6.0
 TURN = math.radians(35)
 NPC_COUNT = 22
-NPC_RADIUS = 260.0
-NPC_STUCK = 25.0
+NPC_MIN, NPC_MAX = 10, 40
+NPC_RADIUS = 230.0
+NPC_SPAWN_MIN = 35.0
+NPC_HIDDEN = 140.0
+NPC_STUCK = 40.0
+SPAWN_CLEAR = 14.0
 MERGE_ZONE = 12.0
+CLAIM_STALL = 1.0
+SHORT_EDGE = 60.0
+WAVE_SPEED = 11.0
+WAVE_EVERY = 12.0
 
 
 def turn_speed(inc, out, cap):
@@ -30,16 +39,67 @@ def turn_speed(inc, out, cap):
     return max(4.5, min(cap, 4.5 + 9.0 * max(0.0, 1.0 - d / (math.pi / 2))))
 
 
-def turn_lane(inc, out):
+def turn_kind(inc, out):
     d = angle_diff(out.start_heading, inc.end_heading)
     if d > TURN:
-        return 0
+        return TURN_LEFT
     if d < -TURN:
-        return inc.lanes - 1
-    return None
+        return TURN_RIGHT
+    return TURN_THROUGH
+
+
+def lane_for(edge, turn, current, bus=False):
+    """Lane on *edge* for *turn*, nearest *current*: OSM turn:lanes first, else left/right-most."""
+    lanes = [k for k in range(edge.lanes) if edge.allows(k, turn)] or list(range(edge.lanes))
+    if not bus:
+        general = [k for k in lanes if k not in edge.bus or turn == TURN_RIGHT and k == edge.lanes - 1]
+        lanes = general or lanes
+    if edge.turns is None:
+        if turn == TURN_LEFT:
+            return lanes[0]
+        if turn == TURN_RIGHT:
+            return lanes[-1]
+    return min(lanes, key=lambda k: (abs(k - current), -k))
+
+
+def turn_lane(inc, out, current=None, bus=False):
+    """Lane *inc* traffic needs for the turn onto *out*, or None to stay in lane."""
+    turn = turn_kind(inc, out)
+    cur = inc.lanes - 1 if current is None else min(int(current), inc.lanes - 1)
+    if turn == TURN_THROUGH and inc.allows(cur, turn) and (bus or cur not in inc.bus):
+        return None
+    return lane_for(inc, turn, cur, bus)
+
+
+def entry_lane(inc, out, lane, after=None, bus=False):
+    """Lane taken on *out*: turns enter the near lane; short edges pre-position for the next turn."""
+    return _entry_lane(inc, out, min(round(lane), inc.lanes - 1), after, bus)
+
+
+@functools.lru_cache(maxsize=8192)
+def _entry_lane(inc, out, lane, after, bus):
+    turn = turn_kind(inc, out)
+    general = list(range(out.lanes)) if bus else out.general_lanes()
+    if turn != TURN_THROUGH:
+        # Multi-lane turns keep their order: the second turn lane enters the second lane.
+        turners = [k for k in range(inc.lanes) if inc.allows(k, turn)] if inc.turns else list(range(inc.lanes))
+        if turn == TURN_RIGHT:
+            turners, general = turners[::-1], general[::-1]
+        rank = turners.index(lane) if lane in turners else 0
+        pick = general[min(rank, len(general) - 1)]
+    else:
+        pick = min(general, key=lambda k: abs(k - min(lane, out.lanes - 1)))
+    if after is not None and out.length < SHORT_EDGE:
+        want = turn_lane(out, after, pick, bus)
+        if want is not None:
+            pick = want
+    return pick
 
 
 class Vehicle:
+    length = CAR_LENGTH
+    bus = False
+
     def __init__(self, edge, s, lane, v, color, rng):
         self.edge, self.s, self.v = edge, s, v
         self.lane = lane
@@ -96,20 +156,24 @@ class Vehicle:
         return px, py, heading
 
     def _entry_lane(self, nxt):
-        d = angle_diff(nxt.start_heading, self.edge.end_heading)
-        if d > TURN:
-            return 0
-        if d < -TURN:
-            return nxt.lanes - 1
-        return min(self.lane, nxt.lanes - 1)
+        after = self.route[1] if len(self.route) > 1 and self.route[0] is nxt else None
+        return entry_lane(self.edge, nxt, self.lane, after, self.bus)
 
     # --- driving ---
 
     def target_lane(self):
-        if not self.route or self.edge.length - self.s > LANE_CHANGE_ZONE:
-            return min(self.lane, self.edge.lanes - 1)
-        tl = turn_lane(self.edge, self.route[0])
-        return self.lane if tl is None else tl
+        """Next lane to move into: one lane at a time toward the lane the route needs."""
+        edge = self.edge
+        lane = min(self.lane, edge.lanes - 1)
+        want = lane
+        if self.route and edge.length - self.s <= LANE_CHANGE_ZONE:
+            tl = turn_lane(edge, self.route[0], lane, self.bus)
+            want = lane if tl is None else tl
+        elif lane in edge.bus and not self.bus:
+            want = min(edge.general_lanes(), key=lambda k: abs(k - lane))
+        if want == lane:
+            return lane
+        return lane + (1 if want > lane else -1)
 
     def advance(self, dt, accel):
         self.accel = accel
@@ -124,13 +188,23 @@ class Vehicle:
                 self.v = 0.0
                 return False
             self.s -= self.edge.length
+            lane = self._entry_lane(self.route[0])
             nxt = self.route.pop(0)
-            lane = self._entry_lane(nxt)
             self.prev, self.prev_offset = self.edge, self.offset()
             self.edge = nxt
             self.lane, self.lane_pos = lane, float(lane)
             self.stop_wait = 0.0
         return True
+
+
+def merge_zone(veh):
+    """Claim a merge early enough to still stop if someone else holds it."""
+    return max(MERGE_ZONE, veh.v * veh.v / (2 * BRAKE) + 4.0)
+
+
+def density(world, hour, weekend=False):
+    """NPC count for the hour, scaled by the City of Austin radar volume profile."""
+    return int(round(NPC_MIN + (NPC_MAX - NPC_MIN) * traffic_level(world, hour, weekend)))
 
 
 def idm(v, v0, gap, dv):
@@ -145,11 +219,15 @@ def idm(v, v0, gap, dv):
 
 
 class Traffic:
-    def __init__(self, world, seed=None, npc_count=NPC_COUNT):
+    def __init__(self, world, seed=None, npc_count=None, hour=13.0, weekend=False):
         self.world = world
         self.rng = random.Random(seed)
         self.t = 0.0
+        self.auto_count = npc_count is None
+        if npc_count is None:
+            npc_count = density(world, hour, weekend)
         self.npc_count = npc_count
+        self.next_wave = 0.0
         self.destination = None
         self.arrived_at = -99.0
         self.trips = 0
@@ -159,9 +237,14 @@ class Traffic:
         self._plan()
         self.npcs = []
         for _ in range(npc_count):
-            npc = self._spawn(20.0, NPC_RADIUS * 0.8)
+            npc = self._spawn(20.0, NPC_RADIUS * 0.8, hide=False)
             if npc:
                 self.npcs.append(npc)
+
+    def set_hour(self, hour, weekend=False):
+        """Follow the City radar volume profile unless a fixed count was asked for."""
+        if self.auto_count:
+            self.npc_count = density(self.world, hour, weekend)
 
     @property
     def vehicles(self):
@@ -178,10 +261,26 @@ class Traffic:
             if path:
                 self.destination = name
                 ego.route = path
+                self._green_wave()
                 return True
         ego.route = self._random_continuation(ego.edge, 4)
         self.destination = None
         return False
+
+    def _green_wave(self, all_lights=False):
+        """Coordinate signals ahead the way a downtown corridor is timed.
+
+        Lights near the car keep running unless *all_lights* (the map overview hides the street).
+        """
+        ego = self.ego
+        self.world.green_wave([ego.edge] + ego.route, self.t - ego.s / WAVE_SPEED, WAVE_SPEED,
+                              skip_near=None if all_lights else ego.pose()[:2])
+        self.next_wave = self.t + WAVE_EVERY
+
+    def start_trip(self):
+        """Called when the overview map gives way to the street view."""
+        if self.destination:
+            self._green_wave(all_lights=True)
 
     def _random_continuation(self, edge, n):
         out = []
@@ -195,24 +294,35 @@ class Traffic:
             out.append(edge)
         return out
 
-    def _spawn(self, rmin, rmax, attempts=25):
-        ex, ey, _ = self.ego.pose()
+    def _spawn(self, rmin, rmax, attempts=25, hide=True, pending=()):
+        """A new NPC near the ego, out of the camera's view so it never pops in."""
+        ex, ey, eh = self.ego.pose()
+        ch, sh = math.cos(eh), math.sin(eh)
         candidates = self.world.edge_grid.query(ex, ey, rmax)
         rng = self.rng
+        others = self.vehicles + list(pending)
+        poses = [v.pose()[:2] for v in others]
         for _ in range(attempts):
             if not candidates:
                 return None
             edge = rng.choice(candidates)
             s = rng.uniform(0, edge.length)
-            x, y, _ = edge.sample(s)
-            if not rmin <= math.hypot(x - ex, y - ey) <= rmax:
+            lane = rng.choice(edge.general_lanes())
+            npc = Vehicle(edge, s, lane, edge.speed * 0.6, (0, 0, 0), rng)
+            x, y, _ = npc.pose()
+            dist = math.hypot(x - ex, y - ey)
+            if not rmin <= dist <= rmax:
                 continue
-            lane = rng.randrange(edge.lanes)
-            if any(o.edge is edge and o.lane == lane and abs(o.s - s) < CAR_LENGTH * 3 for o in self.vehicles):
+            fwd = (x - ex) * ch + (y - ey) * sh
+            side = abs((x - ex) * sh - (y - ey) * ch)
+            if hide and dist < NPC_HIDDEN and fwd > -15 and side < fwd * 0.9 + 15:
                 continue
-            shade = rng.choice([(200, 40, 40), (40, 90, 200), (220, 220, 220), (60, 60, 70),
-                                (200, 160, 40), (90, 160, 90), (150, 150, 160)])
-            npc = Vehicle(edge, s, lane, edge.speed * 0.6, shade, rng)
+            if any(math.hypot(x - px, y - py) < SPAWN_CLEAR for px, py in poses):
+                continue
+            if any(o.edge is edge and o.lane == lane and abs(o.s - s) < CAR_LENGTH * 3 for o in others):
+                continue
+            npc.color = rng.choice([(200, 40, 40), (40, 90, 200), (220, 220, 220), (60, 60, 70),
+                                    (200, 160, 40), (90, 160, 90), (150, 150, 160)])
             npc.route = self._random_continuation(edge, 3)
             return npc
         return None
@@ -226,33 +336,64 @@ class Traffic:
         return by_edge
 
     def _lead_gap(self, veh, by_edge):
-        """(gap, lead speed) to the nearest car ahead in the same lane, looking across edges."""
+        """(gap, lead speed) to the nearest car ahead in the same lane, looking across edges.
+
+        A car changing lanes watches both the lane it is leaving and the one it is entering.
+        """
         dist = -veh.s
         edge = veh.edge
         lane = veh.lane_pos
         path = [edge] + veh.route
+        prev = prev_in = edge
         for i, e in enumerate(path):
             if dist > LOOKAHEAD:
                 break
             if i:
-                lane = min(round(lane), e.lanes - 1)
+                after = path[i + 1] if i + 1 < len(path) else None
+                lane = entry_lane(prev, e, lane, after, veh.bus)
+                prev = e
             best = None
             for o in by_edge.get(e.id, ()):
                 if o is veh:
                     continue
                 crossing = i > 0 and o.s < CAR_LENGTH * 2
-                same = abs(o.lane_pos - lane) < 0.7 or (i == 0 and (o.lane == veh.lane or abs(o.lane_pos - veh.lane) < 0.7))
+                if i == 0:
+                    same = (abs(o.lane_pos - veh.lane_pos) < 0.9 or o.lane == veh.lane
+                            or abs(o.lane_pos - veh.lane) < 0.9)
+                else:
+                    same = abs(o.lane_pos - lane) < 0.9 or o.lane == lane
                 if not same and not crossing:
                     continue
                 if i == 0 and o.s <= veh.s:
                     continue
-                gap = dist + o.s - CAR_LENGTH
+                gap = dist + o.s - (o.length + veh.length) / 2
                 if best is None or gap < best[0]:
                     best = (gap, o.v)
+            if i == 1 and dist < merge_zone(veh):
+                best = self._merging_leader(veh, prev_in, e, lane, dist, by_edge, best)
             if best is not None:
                 return best
             dist += e.length
+            prev_in = e
         return None, 0.0
+
+    def _merging_leader(self, veh, inc, nxt, lane, dist, by_edge, best):
+        """A car from another approach or lane that reaches the same lane first is followed like a leader."""
+        for e in nxt.a.ins:
+            for o in by_edge.get(e.id, ()):
+                if not o.route or o.route[0] is not nxt or o is veh:
+                    continue
+                if e is inc and o.lane == veh.lane:
+                    continue
+                od = e.length - o.s
+                if od >= dist or o._entry_lane(nxt) != lane:
+                    continue
+                if o.v < 0.5 and o.reason in ("RED", "YELLOW", "STOP"):
+                    continue
+                gap = dist - od - (o.length + veh.length) / 2
+                if best is None or gap < best[0]:
+                    best = (gap, o.v)
+        return best
 
     def _stop_line(self, veh):
         """Distance to where *veh* must stop (signal or stop sign), or None."""
@@ -290,33 +431,108 @@ class Traffic:
         return None
 
     def _lane_clear(self, veh, lane, by_edge):
+        if abs(veh.lane_pos - veh.lane) > 0.05:
+            return False
+        if veh.route and veh.edge.length - veh.s < merge_zone(veh):
+            return False
         for o in by_edge.get(veh.edge.id, ()):
-            if o is veh or not (o.lane == lane or abs(o.lane_pos - lane) < 0.7):
+            if o is veh or not (o.lane == lane or abs(o.lane_pos - lane) < 0.9):
                 continue
             ahead = o.s - veh.s
-            need = CAR_LENGTH + MIN_GAP + (veh.v ** 2 / (2 * BRAKE) if ahead >= 0 else o.v)
+            need = (o.length + veh.length) / 2 + MIN_GAP + (veh.v ** 2 / (2 * BRAKE) if ahead >= 0 else o.v)
             if abs(ahead) < need:
                 return False
+        # Cars about to turn in behind us count too.
+        for e in veh.edge.a.ins:
+            for o in by_edge.get(e.id, ()):
+                if o is veh or not o.route or o.route[0] is not veh.edge or o._entry_lane(veh.edge) != lane:
+                    continue
+                behind = e.length - o.s + veh.s
+                if behind < (o.length + veh.length) / 2 + MIN_GAP + o.v:
+                    return False
         return True
 
-    def _merge_wait(self, veh, nxt):
-        """Only one car at a time may merge into a given lane of the next edge."""
-        d_end = veh.edge.length - veh.s
-        if d_end > MERGE_ZONE:
-            return None
-        key = (nxt.id, veh._entry_lane(nxt))
-        holder = self.claims.get(key)
-        if holder is None or holder is veh or not self._holding(holder, nxt):
-            self.claims[key] = veh
-            return None
-        return max(0.05, d_end - 1.0)
+    def _merges_ahead(self, veh):
+        """(prev, edge, lane, distance) for each edge *veh* enters within its merge zone.
 
-    def _holding(self, holder, nxt):
+        Short junction links (OSM splits a turn into 4 m stubs) are claimed together with the
+        edge after them, so a car cannot slip onto the stub after the claim was given away.
+        """
+        zone = merge_zone(veh)
+        dist = veh.edge.length - veh.s
+        prev, lane = veh.edge, veh.lane
+        route = veh.route
+        for i, nxt in enumerate(route):
+            if dist > zone:
+                break
+            after = route[i + 1] if i + 1 < len(route) else None
+            lane = entry_lane(prev, nxt, lane, after, veh.bus)
+            yield prev, nxt, lane, dist
+            dist += nxt.length
+            prev = nxt
+
+    def _merge_wait(self, veh, nxt, by_edge):
+        """Only one car at a time may merge into a given lane of the next edges.
+
+        Cars from other approaches that are closer to the junction (and free to go) go first.
+        Returns the distance to stop at, or None to go.
+        """
+        wanted = list(self._merges_ahead(veh))
+        if not wanted:
+            return None
+        stop = max(0.05, veh.edge.length - veh.s - 1.0)
+        keys = []
+        for prev, edge, lane, dist in wanted:
+            key = (edge.id, lane)
+            holder, since = self.claims.get(key, (None, 0.0))
+            if self._closer_rival(veh, prev, edge, lane, dist, by_edge):
+                break
+            if (holder is not veh and holder is not None and self._holding(holder, edge, since)
+                    and not self._behind(holder, veh)):
+                break
+            keys.append(key)
+        else:
+            for key in keys:
+                if self.claims.get(key, (None,))[0] is not veh:
+                    self.claims[key] = (veh, self.t)
+            return None
+        for key in keys:
+            if self.claims.get(key, (None,))[0] is veh:
+                del self.claims[key]
+        return stop
+
+    @staticmethod
+    def _behind(holder, veh):
+        """Whether *holder* follows *veh* along the same path, so it cannot merge first."""
+        if holder.edge is veh.edge:
+            return holder.s < veh.s and holder.lane == veh.lane
+        return veh.edge in holder.route[:3]
+
+    def _closer_rival(self, veh, prev, nxt, lane, d_end, by_edge):
+        for e in nxt.a.ins:
+            if e is prev:
+                continue
+            for o in by_edge.get(e.id, ()):
+                if not o.route or o.route[0] is not nxt:
+                    continue
+                od = e.length - o.s
+                if od >= d_end - 0.5 or od > merge_zone(o):
+                    continue
+                if o.v < 0.5 and o.reason in ("RED", "YELLOW", "STOP"):
+                    continue
+                if o._entry_lane(nxt) == lane:
+                    return True
+        return False
+
+    def _holding(self, holder, nxt, since):
+        """A claim lapses once its holder is gone or stalls (other than a stop-sign stop)."""
         if holder is not self.ego and holder not in self.npcs:
+            return False
+        if holder.still > CLAIM_STALL and self.t - since > CLAIM_STALL and holder.reason != "STOP":
             return False
         if holder.edge is nxt:
             return holder.s < CAR_LENGTH * 1.5
-        return bool(holder.route) and holder.route[0] is nxt and holder.edge.length - holder.s <= MERGE_ZONE
+        return any(edge is nxt for _, edge, _, _ in self._merges_ahead(holder))
 
     def _accel(self, veh, by_edge):
         veh.reason = ""
@@ -331,7 +547,7 @@ class Traffic:
         gap, lead_v = self._lead_gap(veh, by_edge)
         line = self._stop_line(veh)
         if nxt is not None and (line is None or line > veh.edge.length - veh.s):
-            wait = self._merge_wait(veh, nxt)
+            wait = self._merge_wait(veh, nxt, by_edge)
             if wait is not None:
                 line = wait
                 veh.reason = veh.reason or "YIELD"
@@ -363,21 +579,30 @@ class Traffic:
             self.trips += 1
             self.arrived_at = self.t
             self._plan()
+        elif self.t >= self.next_wave and self.destination:
+            self._green_wave()
         ex, ey, _ = ego.pose()
         keep = []
         for npc in self.npcs:
-            if len(npc.route) < 2:
+            # Plan far enough ahead to claim merges across chains of short junction links.
+            for _ in range(4):
+                if len(npc.route) >= 2 and sum(e.length for e in npc.route) >= LOOKAHEAD:
+                    break
                 tail = npc.route[-1] if npc.route else npc.edge
-                npc.route += self._random_continuation(tail, 3)
+                more = self._random_continuation(tail, 3)
+                if not more:
+                    break
+                npc.route += more
             x, y, _ = npc.pose()
             far = math.hypot(x - ex, y - ey) > NPC_RADIUS
             if far or npc.still > NPC_STUCK or (not npc.route and npc.v == 0):
-                npc = self._spawn(120.0, NPC_RADIUS * 0.9, attempts=6)
+                npc = (self._spawn(NPC_SPAWN_MIN, NPC_RADIUS * 0.9, attempts=6, pending=keep)
+                       if len(keep) < self.npc_count else None)
             if npc:
                 keep.append(npc)
         self.npcs = keep
         while len(self.npcs) < self.npc_count:
-            npc = self._spawn(120.0, NPC_RADIUS * 0.9, attempts=6)
+            npc = self._spawn(NPC_SPAWN_MIN, NPC_RADIUS * 0.9, attempts=6)
             if not npc:
                 break
             self.npcs.append(npc)
@@ -397,8 +622,7 @@ class Traffic:
                     return pts
                 s -= edge.length
                 nxt = route.pop(0)
-                d = angle_diff(nxt.start_heading, edge.end_heading)
-                lane = 0 if d > TURN else (nxt.lanes - 1 if d < -TURN else min(round(lane), nxt.lanes - 1))
+                lane = entry_lane(edge, nxt, lane, route[0] if route else None)
                 edge = nxt
             x, y, h = edge.sample(s)
             off = edge.lane_offset(lane)
