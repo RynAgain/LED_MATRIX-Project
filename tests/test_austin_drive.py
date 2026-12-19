@@ -878,3 +878,60 @@ class TestNightLook:
             return sum(p[0] > 120 and p[0] > p[2] + 50 for p in img.getdata())
         assert warm(r.render(tr, cam, hour=23, hud=False)) > 5
         assert warm(r.render(tr, cam, hour=12, hud=False)) < warm(r.render(tr, cam, hour=23, hud=False))
+
+
+# --- streets and buildings (part C) -------------------------------------------------------
+
+class TestStreets:
+    def test_sidewalks_and_curbs_line_streets_but_not_highways(self):
+        data = block_data()
+        data["classes"] = ["secondary", "motorway"]
+        data["edges"][2][2] = 1
+        r = Renderer(World(data))
+        assert len(r.s_quad) == 2 * (len(data["edges"]) - 1)
+        assert (r.m_kind == 2).sum() == len(r.s_quad)
+        hw = edge_between(r.world, 2, 3)
+        assert not any(abs(x - 400) < 1 and 10 < y < 90 for x, y in r.s_mid.tolist()) and hw.cls == "motorway"
+
+    def test_marked_crossings_get_zebra_stripes(self):
+        data = block_data()
+        data["crossings"] = [[100 * 2, 0, 2, 0], [300 * 2, 0, 0, 0]]
+        w = World(data)
+        r = Renderer(w)
+        marked = [cw for cw in w.crosswalks if cw.kind == 2]
+        assert len(marked) == 1 and len(w.crosswalks) == 2
+        assert len(r.c_quad) == int(marked[0].width / render_mod.CROSS_PITCH)
+        assert all(abs(x - 100) <= render_mod.CROSS_DEPTH for x, _y in r.c_mid.tolist())
+        tr = solo(w, edge_between(w, 0, 1), s=70.0, route=[edge_between(w, 1, 2)])
+        cam = Camera(*tr.ego.pose())
+
+        def white():
+            return sum(min(p) > 140 for p in r.render(tr, cam, hour=12, hud=False).getdata())
+        striped = white()
+        r.c_quad, r.c_mid, r.c_rad = r.c_quad[:0], r.c_mid[:0], r.c_rad[:0]
+        r._local_at = None
+        assert striped > white() + 5
+
+    def test_osm_trees_are_drawn(self):
+        data = block_data()
+        data["trees"] = [60 * 2, -8 * 2, 80 * 2, -8 * 2]
+        w = World(data)
+        r = Renderer(w)
+        assert r.trees.tolist() == [[60, -8], [80, -8]]
+        tr = solo(w, edge_between(w, 0, 1), s=30.0, route=[edge_between(w, 1, 2)])
+        cam = Camera(*tr.ego.pose())
+        green = sum(p[1] > p[0] + 25 and p[1] > p[2] + 25 for p in r.render(tr, cam, hour=12, hud=False).getdata())
+        r.trees = r.trees[:0]
+        r._local_at = None
+        bare = sum(p[1] > p[0] + 25 and p[1] > p[2] + 25 for p in r.render(tr, cam, hour=12, hud=False).getdata())
+        assert green > bare
+
+    def test_day_walls_get_a_window_grid(self, block):
+        r = Renderer(block)
+        b = block.buildings[0]
+        cam_r, cam_d, cam_v = [-10.0, 10.0, 10.0, -10.0], [30.0, 30.0, 30.0, 30.0], [-5.0, -5.0, 35.0, 35.0]
+        day = r._stripes(b, cam_r, cam_d, cam_v, 0.0, 40.0, 30.0, (150, 140, 130), palette(12), 20.0, 0)
+        floors = int((40.0 - 1.0 - render_mod.FLOOR * 0.6) / render_mod.FLOOR) + 1
+        assert len(day) == floors * int(20.0 / render_mod.WINDOW)
+        far = r._stripes(b, cam_r, cam_d, cam_v, 0.0, 40.0, 200.0, (150, 140, 130), palette(12), 20.0, 0)
+        assert len(far) < len(day)
