@@ -17,7 +17,7 @@ A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles t
 | Billiards | 8-ball between two AI players: full rack, fouls and ball in hand, shot planning, match score |
 | Galaga | Classic arcade-style space shooter |
 | Space Invaders | Retro alien invasion game |
-| Tanks | Tank battle simulation |
+| Tanks | Artillery duel: destructible hills, wind, AI gunners (playable) |
 | Tetris | AI-driven falling blocks with line clears |
 | Star Fox | Self-playing Corneria mission: wingmate fly-in, formations, rings, boss fight, victory flyout; also controller-playable |
 | Zelda Woods | Self-playing forest adventure with village errands, puzzles, sword combat and guardians; progress saves between slots |
