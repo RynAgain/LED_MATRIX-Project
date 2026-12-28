@@ -4,7 +4,8 @@ import functools
 import math
 import random
 
-from src.display.austin_drive.world import TURN_LEFT, TURN_RIGHT, TURN_THROUGH, angle_diff, traffic_level
+from src.display.austin_drive.world import (TURN_LEFT, TURN_RIGHT, TURN_THROUGH, angle_diff, successors,
+                                          traffic_level)
 
 CAR_LENGTH = 4.6
 ACCEL = 2.0
@@ -28,6 +29,9 @@ SPAWN_CLEAR = 14.0
 MERGE_ZONE = 12.0
 CLAIM_STALL = 1.0
 SHORT_EDGE = 60.0
+MAX_OFFSET = 20.0
+LINK = 30.0
+LANE_SPAN = 35.0
 WAVE_SPEED = 11.0
 WAVE_EVERY = 12.0
 BUS_LENGTH = 12.2
@@ -62,6 +66,20 @@ def turn_kind(inc, out):
     return TURN_THROUGH
 
 
+def route_turn(edge, route):
+    """Turn made at the end of *edge*, judged against the road past any short junction links.
+
+    Where the road only leads one way there is no choice to make, so no lane to be in.
+    """
+    out, choice = route[0], len(successors(edge)) > 1
+    for nxt in route[1:]:
+        if out.length >= LINK:
+            break
+        choice = choice or len(successors(out)) > 1
+        out = nxt
+    return turn_kind(edge, out) if choice else TURN_THROUGH
+
+
 def lane_for(edge, turn, current, bus=False):
     """Lane on *edge* for *turn*, nearest *current*: OSM turn:lanes first, else left/right-most."""
     lanes = [k for k in range(edge.lanes) if edge.allows(k, turn)] or list(range(edge.lanes))
@@ -76,9 +94,9 @@ def lane_for(edge, turn, current, bus=False):
     return min(lanes, key=lambda k: (abs(k - current), -k))
 
 
-def turn_lane(inc, out, current=None, bus=False):
+def turn_lane(inc, out, current=None, bus=False, turn=None):
     """Lane *inc* traffic needs for the turn onto *out*, or None to stay in lane."""
-    turn = turn_kind(inc, out)
+    turn = turn_kind(inc, out) if turn is None else turn
     cur = inc.lanes - 1 if current is None else min(int(current), inc.lanes - 1)
     if turn == TURN_THROUGH and inc.allows(cur, turn) and (bus or cur not in inc.bus):
         return None
@@ -179,14 +197,22 @@ class Vehicle:
 
     # --- driving ---
 
+    def needed_lane(self):
+        """Lane the next maneuver needs on this edge, or None when the current lane will do."""
+        if not self.route:
+            return None
+        lane = min(self.lane, self.edge.lanes - 1)
+        tl = turn_lane(self.edge, self.route[0], lane, self.bus, route_turn(self.edge, self.route))
+        return None if tl == lane else tl
+
     def target_lane(self):
         """Next lane to move into: one lane at a time toward the lane the route needs."""
         edge = self.edge
         lane = min(self.lane, edge.lanes - 1)
         want = lane
-        if self.route and edge.length - self.s <= LANE_CHANGE_ZONE:
-            tl = turn_lane(edge, self.route[0], lane, self.bus)
-            want = lane if tl is None else tl
+        need = self.needed_lane()
+        if need is not None and edge.length - self.s <= LANE_CHANGE_ZONE + (abs(need - lane) - 1) * LANE_SPAN:
+            want = need
         elif lane in edge.bus and not self.bus:
             want = min(edge.general_lanes(), key=lambda k: abs(k - lane))
         elif self.bus and edge.bus and lane not in edge.bus:
@@ -295,6 +321,31 @@ def _cross_s(edge, a, b):
     return None
 
 
+def _cross_s_lanes(edge, a, b):
+    """Like _cross_s, but along each lane's own path: wide roads put outer lanes far off the centreline."""
+    centre = _cross_s(edge, a, b)
+    hits = [] if centre is None else [centre]
+    for lane in range(edge.lanes):
+        off = edge.lane_offset(lane)
+        for i, (p, q) in enumerate(zip(edge.pts, edge.pts[1:])):
+            h = math.atan2(q[1] - p[1], q[0] - p[0])
+            dx, dy = math.sin(h) * off, -math.cos(h) * off
+            seg = ((p[0] + dx, p[1] + dy), (q[0] + dx, q[1] + dy))
+            k = _cross_s(_Path(seg), a, b)
+            if k is not None:
+                hits.append(edge.cum[i] + k)
+                break
+    return min(hits) if hits else None
+
+
+class _Path:
+    __slots__ = ("pts", "cum")
+
+    def __init__(self, pts):
+        self.pts = pts
+        self.cum = [0.0, math.dist(*pts)]
+
+
 def _project_side(edge, x, y):
     """(s, distance) of (x, y) onto *edge* if it lies on the right (kerb) side, else (s, None)."""
     best = (0.0, None, 1e18)
@@ -326,6 +377,7 @@ class Traffic:
         self._index_stops()
         self.next_wave = 0.0
         self.destination = None
+        self.goal = None
         self.arrived_at = -99.0
         self.trips = 0
         self.claims = {}
@@ -355,10 +407,13 @@ class Traffic:
             nx, ny = -math.sin(cw.heading), math.cos(cw.heading)
             a = (cw.x - nx * reach, cw.y - ny * reach)
             b = (cw.x + nx * reach, cw.y + ny * reach)
-            for e in self.world.edge_grid.query(cw.x, cw.y, reach):
-                s = _cross_s(e, a, b)
+            for e in self.world.edge_grid.query(cw.x, cw.y, reach + MAX_OFFSET):
+                s = _cross_s_lanes(e, a, b)
                 if s is not None:
                     self.crossings.setdefault(e.id, []).append((s, cw))
+        # Nearest first: the stop line is the first crossing ahead with someone on it.
+        for items in self.crossings.values():
+            items.sort(key=lambda item: item[0])
 
     def _index_stops(self):
         """OSM bus stops snapped to the kerb side of the edge they serve: {edge id: [s]}."""
@@ -384,12 +439,12 @@ class Traffic:
             name, node = self.rng.choice(choices)
             path = world.route(ego.edge, node)
             if path:
-                self.destination = name
+                self.destination, self.goal = name, node
                 ego.route = path
                 self._green_wave()
                 return True
         ego.route = self._random_continuation(ego.edge, 4)
-        self.destination = None
+        self.destination = self.goal = None
         return False
 
     def _green_wave(self, all_lights=False):
@@ -418,6 +473,40 @@ class Traffic:
             edge = self.rng.choice(pool)
             out.append(edge)
         return out
+
+    def _through_links(self, edge):
+        """*edge* plus the straightest short junction links after it."""
+        path = [edge]
+        while path[-1].length < LINK and len(path) < 6:
+            options = self.world.successors(path[-1])
+            if not options:
+                break
+            path.append(min(options, key=lambda e: abs(angle_diff(e.start_heading, path[-1].end_heading))))
+        return path
+
+    def _fallback(self, veh):
+        """A car that can no longer reach its turn lane takes a move its own lane allows."""
+        edge, lane = veh.edge, veh.lane
+        options = []
+        for out in self.world.successors(edge):
+            path = self._through_links(out)
+            turn = route_turn(edge, path)
+            if turn_lane(edge, out, lane, veh.bus, turn) in (None, lane):
+                options.append((abs(angle_diff(path[-1].start_heading, edge.end_heading)), path))
+        if not options:
+            return False
+        path = min(options, key=lambda o: o[0])[1]
+        rest = None
+        if veh is self.ego and self.goal is not None:
+            rest = [] if path[-1].b is self.goal else self.world.route(path[-1], self.goal)
+        if rest is None:
+            rest = self._random_continuation(path[-1], 3)
+            if veh is self.ego:
+                self.destination = self.goal = None
+        veh.route = path + rest
+        if veh is self.ego and self.destination:
+            self._green_wave()
+        return True
 
     def _spawn(self, rmin, rmax, attempts=25, hide=True, pending=()):
         """A new NPC near the ego, out of the camera's view so it never pops in."""
@@ -743,6 +832,8 @@ class Traffic:
         by_edge = self._occupancy()
         accels = [(veh, self._accel(veh, by_edge)) for veh in self.vehicles]
         for veh, a in accels:
+            if veh.route and veh.edge.length - veh.s < merge_zone(veh) and veh.needed_lane() is not None:
+                self._fallback(veh)
             target = veh.target_lane()
             if target != veh.lane and self._lane_clear(veh, target, by_edge):
                 veh.lane = target

@@ -17,6 +17,7 @@ LANE_WIDTH = 3.3
 CELL = 64.0
 MPH = 0.44704
 LEFT_TURN_COST = 8.0
+U_TURN = math.radians(150)
 RIGHT_TURN_COST = 3.0
 SIGNAL_COST = 6.0
 SIGNAL_CLUSTER = 32.0
@@ -507,8 +508,7 @@ class World:
         return cost
 
     def successors(self, edge):
-        outs = [e for e in edge.b.outs if e is not edge.twin]
-        return outs or list(edge.b.outs)
+        return successors(edge)
 
     def route(self, start_edge, goal_node):
         """Edges after *start_edge* leading to *goal_node* (A* on travel time)."""
@@ -536,6 +536,13 @@ class World:
                     h = math.dist((nxt.b.x, nxt.b.y), (gx, gy)) / vmax
                     heapq.heappush(heap, (cost + h, cost, nxt.id))
         return None
+
+
+def successors(edge):
+    """Edges a car may take after *edge*; U-turns only where nothing else leads on."""
+    outs = [e for e in edge.b.outs if e is not edge.twin]
+    ahead = [e for e in outs if abs(angle_diff(e.start_heading, edge.end_heading)) < U_TURN]
+    return ahead or outs or list(edge.b.outs)
 
 
 def _project(edge, x, y):

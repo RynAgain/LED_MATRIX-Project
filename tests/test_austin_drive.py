@@ -21,9 +21,9 @@ from src.display.austin_drive import render as render_mod
 from src.display.austin_drive import sim as sim_mod
 from src.display.austin_drive import world as world_mod
 from src.display.austin_drive.render import Camera, Renderer, clip_project, palette
-from src.display.austin_drive.sim import (CAR_LENGTH, CLAIM_STALL, MIN_GAP, NPC_HIDDEN, SPAWN_CLEAR, STOP_BACK,
-                                          Traffic, Vehicle, density, entry_lane, idm, turn_kind, turn_lane,
-                                          turn_speed)
+from src.display.austin_drive.sim import (CAR_LENGTH, CLAIM_STALL, LANE_CHANGE_ZONE, MIN_GAP, NPC_HIDDEN,
+                                          SPAWN_CLEAR, STOP_BACK, Traffic, Vehicle, density, entry_lane, idm,
+                                          route_turn, turn_kind, turn_lane, turn_speed)
 from src.display.austin_drive.world import (ALL_RED, CYCLE, LANE_WIDTH, LPI, TURN_LEFT, TURN_RIGHT,
                                             TURN_THROUGH, YELLOW, Grid, World, angle_diff, short_name,
                                             traffic_level)
@@ -822,6 +822,97 @@ class TestTrafficRealism:
 
 # --- ego car and night look (part B) ------------------------------------------------------
 
+def junction_data():
+    """A 4-lane one-way street whose right turn sits past a 7 m OSM junction link.
+
+    Nodes: 0 -> 1 (150 m), 1 -> 2 (the 7 m link), then 2 -> 3 straight on, 2 -> 4 right,
+    2 -> 5 a separate way straight back (a U-turn), and 3 -> 6 a lone 40 degree bend.
+    """
+    q = 2
+    pts = [(0, 0), (150, 0), (157, 0), (257, 0), (157, -100), (0, 6), (334, -64)]
+    nodes = [[x * q, y * q, 0] for x, y in pts]
+    edges = [[0, 1, 0, 4, 0, 30, 1, []], [1, 2, 0, 4, 0, 30, 1, []], [2, 3, 0, 2, 0, 30, 1, []],
+             [2, 4, 0, 2, 0, 30, 2, []], [2, 5, 0, 2, 0, 30, 1, []], [3, 6, 0, 2, 0, 30, 1, []]]
+    data = block_data(signal=False, buildings=False)
+    data.update(nodes=nodes, edges=edges, bounds=[-50 * q, -150 * q, 400 * q, 50 * q],
+                landmarks=[["EAST", 334 * q, -64 * q], ["SOUTH", 157 * q, -100 * q]])
+    return data
+
+
+class TestTurnLanes:
+    @pytest.fixture
+    def junction(self):
+        w = World(junction_data())
+        return w, {(e.a.id, e.b.id): e for e in w.edges}
+
+    def test_turn_is_judged_past_short_junction_links(self, junction):
+        w, e = junction
+        inc, link, right, straight = e[0, 1], e[1, 2], e[2, 4], e[2, 3]
+        assert turn_kind(inc, link) == TURN_THROUGH
+        assert route_turn(inc, [link, right]) == TURN_RIGHT
+        assert route_turn(inc, [link, straight]) == TURN_THROUGH
+
+    def test_no_lane_is_needed_where_the_road_only_goes_one_way(self, junction):
+        w, e = junction
+        assert turn_kind(e[2, 3], e[3, 6]) == TURN_RIGHT
+        assert route_turn(e[2, 3], [e[3, 6]]) == TURN_THROUGH
+
+    def test_no_u_turn_where_another_way_leads_on(self, junction):
+        w, e = junction
+        assert e[2, 5] not in w.successors(e[1, 2])
+        assert set(w.successors(e[1, 2])) == {e[2, 3], e[2, 4]}
+
+    def test_crossing_three_lanes_starts_before_the_usual_zone(self, junction):
+        w, e = junction
+        far = 150.0 - LANE_CHANGE_ZONE - 25.0
+        tr = solo(w, e[0, 1], s=far, lane=0, v=10.0, route=[e[1, 2], e[2, 4]])
+        assert tr.ego.target_lane() == 1
+        tr.ego.route = [e[1, 2], e[2, 3]]
+        assert tr.ego.target_lane() == 0
+
+    def test_car_reaches_the_turn_lane_beyond_a_junction_link(self, junction):
+        w, e = junction
+        tr = solo(w, e[0, 1], s=20.0, lane=0, v=12.0, route=[e[1, 2], e[2, 4]])
+        lanes = []
+        for _ in range(int(20 / 0.05)):
+            if tr.ego.edge is e[0, 1]:
+                lanes.append(tr.ego.lane)
+            tr.step(0.05)
+            if tr.ego.edge is e[2, 4]:
+                break
+        assert tr.ego.edge is e[2, 4]
+        assert lanes[-1] == 3
+
+    def test_car_boxed_out_of_its_turn_lane_goes_straight_instead(self, junction):
+        w, e = junction
+        tr = solo(w, e[0, 1], s=125.0, lane=0, v=12.0, route=[e[1, 2], e[2, 4]])
+        tr.goal = None
+        beside = Vehicle(e[0, 1], 125.0, 1, 12.0, (0, 0, 200), tr.rng)
+        beside.route = [e[1, 2], e[2, 3]]
+        tr.npcs, tr.npc_count = [beside], 1
+        tr.step(0.05)
+        assert e[2, 4] not in tr.ego.route
+        assert tr.ego.route[:2] == [e[1, 2], e[2, 3]]
+
+    def test_ego_turns_from_a_lane_that_allows_the_turn(self, austin):
+        """The ego never makes a turn at a real junction from a lane that may not turn that way."""
+        bad = []
+        for seed in (2, 5):
+            tr = Traffic(austin, seed=seed)
+            last = None
+            for _ in range(int(240 / 0.1)):
+                edge, lane, route = tr.ego.edge, tr.ego.lane, list(tr.ego.route)
+                tr.step(0.1)
+                if tr.ego.edge is edge or not route or edge.length < sim_mod.LINK:
+                    continue
+                turn = route_turn(edge, route)
+                if turn != TURN_THROUGH and turn_lane(edge, route[0], lane, turn=turn) not in (None, lane):
+                    bad.append((seed, round(tr.t), edge.name, lane, turn))
+                last = edge
+            assert last is not None
+        assert bad == []
+
+
 class TestNightLook:
     def _scene(self, block, v=8.0, accel=0.0):
         tr = solo(block, edge_between(block, 0, 1), s=20.0, v=v, route=[edge_between(block, 1, 2)])
@@ -1048,6 +1139,28 @@ class TestStreetLife:
         for _ in range(200):
             tr.step(0.05)
         assert tr.ego.edge is not edge_between(w, 0, 1) or tr.ego.s > cross_s
+
+    def test_nearer_busy_crossing_is_not_hidden_by_a_farther_one(self):
+        data = block_data(signal=False)
+        data["crossings"] = [[150 * 2, 0, 2, 0], [60 * 2, 0, 2, 0]]
+        w = World(data)
+        tr = solo(w, edge_between(w, 0, 1), s=5.0, v=10.0, route=[edge_between(w, 1, 2)])
+        far, near = w.crosswalks
+        assert [cw for _, cw in tr.crossings[tr.ego.edge.id]] == [near, far]
+        tr.peds = []
+        for cw in (far, near):
+            p = self._walker(w)
+            p.crosswalk = cw
+            tr.peds.append(p)
+        line = tr._stop_line(tr.ego)
+        assert tr.ego.reason == "PED" and line < 60.0 - tr.ego.s
+
+    def test_crossing_that_only_reaches_the_outer_lanes_still_counts(self):
+        e = edge_between(World(block_data(lanes=4)), 0, 1)
+        outer = -e.lane_offset(0)
+        a, b = (100.0, outer - 1.5), (100.0, outer + 1.5)
+        assert sim_mod._cross_s(e, a, b) is None
+        assert sim_mod._cross_s_lanes(e, a, b) == pytest.approx(100.0)
 
     def test_walkers_never_step_in_front_of_a_close_car(self):
         data = block_data(signal=False)
