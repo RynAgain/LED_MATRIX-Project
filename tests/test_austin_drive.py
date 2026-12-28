@@ -113,8 +113,8 @@ class TestWorld:
     def test_lane_offsets_drive_on_the_right(self):
         w = World(block_data(lanes=2))
         e = edge_between(w, 0, 1)
-        assert e.lane_offset(0) == pytest.approx(1.5 * LANE_WIDTH)
-        assert e.lane_offset(1) == pytest.approx(0.5 * LANE_WIDTH)
+        assert e.lane_offset(0) == pytest.approx(0.5 * LANE_WIDTH)
+        assert e.lane_offset(1) == pytest.approx(1.5 * LANE_WIDTH)
         data = block_data(lanes=3)
         data["edges"][0][4] = 0
         one_way = edge_between(World(data), 0, 1)
@@ -969,6 +969,108 @@ class TestTurnLanes:
         assert bad == []
 
 
+def crossroads_data(signal=False, lanes=1, east=100):
+    """Two two-way roads crossing at node 0; arms end at 1 (west), 2 (east), 3 (south), 4 (north)."""
+    q = 2
+    pts = [(0, 0), (-150, 0), (east, 0), (0, -100), (0, 100), (east, -100), (east + 100, 0)]
+    nodes = [[x * q, y * q, 1 if signal and i == 0 else 0] for i, (x, y) in enumerate(pts)]
+    edges = [[1, 0, 0, lanes, lanes, 30, 1, []], [0, 2, 0, lanes, lanes, 30, 1, []],
+             [3, 0, 0, lanes, lanes, 30, 2, []], [0, 4, 0, lanes, lanes, 30, 2, []],
+             [2, 5, 0, lanes, lanes, 30, 2, []], [2, 6, 0, lanes, lanes, 30, 1, []]]
+    data = block_data(signal=False, buildings=False)
+    data.update(nodes=nodes, edges=edges, bounds=[-200 * q, -150 * q, (east + 150) * q, 150 * q],
+                landmarks=[["EAST", (east + 100) * q, 0], ["NORTH", 0, 100 * q]])
+    return data
+
+
+def _overlap(a, b):
+    """Whether two cars' bodies intersect (separating-axis test on their rectangles)."""
+    boxes = []
+    for veh in (a, b):
+        x, y, h = veh.pose()
+        c, s = math.cos(h), math.sin(h)
+        hl, hw = veh.length / 2 - 0.15, render_mod.CAR_WIDTH / 2 - 0.15
+        boxes.append([(x + u * c - v * s, y + u * s + v * c) for u, v in ((hl, hw), (hl, -hw), (-hl, -hw), (-hl, hw))])
+    for poly in boxes:
+        for i in range(4):
+            (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % 4]
+            nx, ny = y2 - y1, x1 - x2
+            pa = [nx * x + ny * y for x, y in boxes[0]]
+            pb = [nx * x + ny * y for x, y in boxes[1]]
+            if max(pa) < min(pb) or max(pb) < min(pa):
+                return False
+    return True
+
+
+class TestJunctions:
+    @pytest.fixture
+    def cross(self):
+        w = World(crossroads_data())
+        return w, {(e.a.id, e.b.id): e for e in w.edges}
+
+    @staticmethod
+    def _rival(tr, edge, s, v, route):
+        o = Vehicle(edge, s, edge.lanes - 1 if not edge.two_way else 0, v, (0, 0, 200), tr.rng)
+        o.route = list(route)
+        tr.npcs, tr.npc_count = [o], 1
+        return o
+
+    @staticmethod
+    def _drive(tr, o, seconds):
+        hits, order = 0, []
+        for _ in range(int(seconds / 0.05)):
+            tr.step(0.05)
+            hits += _overlap(tr.ego, o)
+            for veh in (tr.ego, o):
+                if veh.prev is not None and veh.prev.b.id == 0 and veh not in order:
+                    order.append(veh)
+        return hits, order
+
+    def test_crossing_paths_never_overlap(self, cross):
+        w, e = cross
+        tr = solo(w, e[1, 0], s=130.0, v=10.0, route=[e[0, 2], e[2, 6]])
+        tr.goal = None
+        o = self._rival(tr, e[3, 0], 80.0, 10.0, [e[0, 4]])
+        hits, order = self._drive(tr, o, 8.0)
+        assert hits == 0
+        assert len(order) == 2
+
+    def test_left_turn_waits_for_oncoming_traffic_at_a_green(self):
+        w = World(crossroads_data(signal=True))
+        e = {(x.a.id, x.b.id): x for x in w.edges}
+        with patch.object(w, "signal_state", return_value="green"):
+            tr = solo(w, e[1, 0], s=135.0, v=8.0, route=[e[0, 4]])
+            tr.goal = None
+            o = self._rival(tr, e[2, 0], 80.0, 12.0, [e[0, 1]])
+            hits, order = self._drive(tr, o, 10.0)
+        assert hits == 0
+        assert order == [o, tr.ego]
+
+    def test_car_waits_out_of_the_box_when_the_exit_is_full(self, cross):
+        w, e = cross
+        tr = solo(w, e[1, 0], s=110.0, v=10.0, route=[e[0, 2], e[2, 6]])
+        tr.goal = None
+        o = self._rival(tr, e[0, 2], 7.0, 0.0, [e[2, 6]])
+        o.top_speed = 0.0
+        for _ in range(int(10 / 0.05)):
+            tr.step(0.05)
+        assert tr.ego.edge is e[1, 0] and tr.ego.v < 0.1
+        assert tr.ego.reason == "BOX"
+        assert tr.ego.s + tr.ego.length / 2 < e[1, 0].length - STOP_BACK
+
+    def test_straight_onto_a_short_block_lines_up_for_its_turn(self):
+        w = World(crossroads_data(lanes=3, east=40))
+        e = {(x.a.id, x.b.id): x for x in w.edges}
+        tr = solo(w, e[1, 0], s=100.0, lane=0, v=10.0, route=[e[0, 2], e[2, 5]])
+        assert turn_kind(e[0, 2], e[2, 5]) == TURN_RIGHT
+        assert tr.ego.target_lane() == 1
+
+    def test_two_way_lanes_count_out_from_the_centre_line(self):
+        wide = World(crossroads_data(lanes=3))
+        arm = next(x for x in wide.edges if x.a.id == 1 and x.b.id == 0)
+        assert [arm.lane_offset(k) for k in range(3)] == pytest.approx([0.5 * LANE_WIDTH, 1.5 * LANE_WIDTH, 2.5 * LANE_WIDTH])
+
+
 class TestNightLook:
     def _scene(self, block, v=8.0, accel=0.0):
         tr = solo(block, edge_between(block, 0, 1), s=20.0, v=v, route=[edge_between(block, 1, 2)])
@@ -1213,7 +1315,7 @@ class TestStreetLife:
 
     def test_crossing_that_only_reaches_the_outer_lanes_still_counts(self):
         e = edge_between(World(block_data(lanes=4)), 0, 1)
-        outer = -e.lane_offset(0)
+        outer = -e.lane_offset(e.lanes - 1)
         a, b = (100.0, outer - 1.5), (100.0, outer + 1.5)
         assert sim_mod._cross_s(e, a, b) is None
         assert sim_mod._cross_s_lanes(e, a, b) == pytest.approx(100.0)

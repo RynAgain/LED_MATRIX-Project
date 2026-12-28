@@ -1,6 +1,8 @@
 """Traffic on the downtown graph: one planned ego car plus wandering NPC cars."""
 
+import copy
 import functools
+import itertools
 import math
 import random
 
@@ -51,6 +53,12 @@ PED_SPEED = 1.35
 PED_KERB = 1.2
 PED_GAP = 30.0
 CROSS_BACK = 2.5
+BOX_APPROACH = 45.0
+BOX_STEP = 1.5
+BOX_CLEARANCE = 0.4
+JUNCTION_GAP = 1.0
+MAX_PULL = 10.0
+EXIT_SLOW = 2.0
 
 
 def turn_speed(inc, out, cap):
@@ -131,9 +139,13 @@ def _entry_lane(inc, out, lane, after, bus):
     return pick
 
 
+_serials = itertools.count()
+
+
 class Vehicle:
     kind = "car"
     length = CAR_LENGTH
+    width = 1.9
     bus = False
     top_speed = None
 
@@ -154,6 +166,12 @@ class Vehicle:
         self.reason = ""
         self.dwell = 0.0
         self.served = set()
+        self.serial = next(_serials)
+        self.box = None
+        self.box_line = 0.0
+        self.box_in = None
+        self.box_memo = None
+        self.ahead_memo = None
 
     # --- geometry ---
 
@@ -207,6 +225,28 @@ class Vehicle:
         lane = min(self.lane, self.edge.lanes - 1)
         return turn_lane(self.edge, self.route[0], lane, self.bus, route_turn(self.edge, self.route))
 
+    def _ahead_lane(self):
+        """Going straight onto a block too short to change lanes on, the lane that lines up with its turn."""
+        edge, route = self.edge, self.route
+        j = next((i for i, e in enumerate(route) if e.length >= LINK), None)
+        if j is None or j + 1 >= len(route) or route_turn(edge, route) != TURN_THROUGH:
+            return None
+        block = route[j]
+
+        def land(k):
+            prev = edge
+            for e in route[:j + 1]:
+                k, prev = entry_lane(prev, e, k, None, self.bus), e
+            return k
+
+        lane = min(self.lane, edge.lanes - 1)
+        at = land(lane)
+        want = turn_lane(block, route[j + 1], at, self.bus, route_turn(block, route[j + 1:]))
+        if want is None or block.length >= LANE_CHANGE_ZONE + max(0, abs(want - at) - 1) * LANE_SPAN:
+            return None
+        ok = [k for k in range(edge.lanes) if edge.allows(k, TURN_THROUGH) and (self.bus or k not in edge.bus)]
+        return min(ok, key=lambda k: (abs(land(k) - want), abs(k - lane)), default=None)
+
     def needed_lane(self):
         """Lane to move to for the next maneuver, or None when the current lane will do."""
         tl = self._turn_lane()
@@ -218,6 +258,11 @@ class Vehicle:
         lane = min(self.lane, edge.lanes - 1)
         want = lane
         need = self._turn_lane()
+        if need is None:
+            head = (edge, lane) + tuple(self.route[:6])
+            if self.ahead_memo is None or self.ahead_memo[0] != head:
+                self.ahead_memo = (head, self._ahead_lane())
+            need = self.ahead_memo[1]
         zone = LANE_CHANGE_ZONE + max(0, abs(need - lane) - 1) * LANE_SPAN if need is not None else LANE_CHANGE_ZONE
         if self.route and edge.length - self.s <= zone:
             # Includes staying put: a kerb bus lane may be the lane to turn right from.
@@ -256,6 +301,7 @@ class Bus(Vehicle):
     """A city bus: long, uses bus lanes and dwells at real OSM bus stops."""
     kind = "bus"
     length = BUS_LENGTH
+    width = 2.55
     bus = True
 
 
@@ -263,6 +309,7 @@ class Scooter(Vehicle):
     """A dockless e-scooter riding in the kerb lane."""
     kind = "scooter"
     length = SCOOTER_LENGTH
+    width = 0.5
     top_speed = SCOOTER_SPEED
 
 
@@ -291,6 +338,41 @@ class Pedestrian:
 def merge_zone(veh):
     """Claim a merge early enough to still stop if someone else holds it."""
     return max(MERGE_ZONE, veh.v * veh.v / (2 * BRAKE) + 4.0)
+
+
+def eta(d, v, vmax):
+    """Seconds to cover *d* metres from speed *v*, accelerating up to *vmax*."""
+    if d <= 0:
+        return 0.0
+    vmax = max(vmax, v, 0.5)
+    t1 = (vmax - v) / ACCEL
+    d1 = (v + vmax) / 2 * t1
+    if d <= d1:
+        return (math.sqrt(v * v + 2 * ACCEL * d) - v) / ACCEL
+    return t1 + (d - d1) / vmax
+
+
+class Box:
+    """One way through a junction: the end of the approach edge, short links, and the first metres of the exit.
+
+    *pts* are (distance from the approach edge's start, x, y) along the lane the car drives.
+    """
+
+    def __init__(self, key, edges, pts, lanes, turn, vmax):
+        self.key, self.edges, self.pts, self.lanes = key, edges, pts, lanes
+        self.turn, self.vmax = turn, vmax
+        self.off = {}
+        d = 0.0
+        for e in edges:
+            self.off.setdefault(e.id, d)
+            d += e.length
+        self.end = pts[-1][0]
+        self.exit = edges[-1]
+        self.exit_lane = lanes[-1]
+        self.nodes = frozenset(e.b.id for e in edges[:-1])
+        xs, ys = [p[1] for p in pts], [p[2] for p in pts]
+        self.bbox = (min(xs), min(ys), max(xs), max(ys))
+        self.signal = any(e.b.signal for e in edges[:-1])
 
 
 def density(world, hour, weekend=False):
@@ -390,6 +472,12 @@ class Traffic:
         self.arrived_at = -99.0
         self.trips = 0
         self.claims = {}
+        self.junctions = {n.id for n in world.nodes
+                          if n.signal or n.stop or len({e.b for e in n.outs} | {e.a for e in n.ins}) >= 3}
+        self.boxes = {}
+        self.conflicts = {}
+        self.pulls = {}
+        self.box_peers = {}
         start = self.rng.choice([e for e in world.edges if e.lanes >= 2 and e.length > 40] or world.edges)
         self.ego = Vehicle(start, start.length * 0.3, start.lanes - 1, 0.0, (230, 230, 240), self.rng)
         self._plan()
@@ -712,21 +800,269 @@ class Traffic:
 
     def _stop_s(self, e, veh):
         """Where on *e* the car's centre stops for a signal or stop sign."""
-        line = e.length - STOP_BACK
+        line = e.length - STOP_BACK - (veh.length - CAR_LENGTH) / 2
+        box = veh.box
+        if box is not None and box.edges[0] is e:
+            line -= self._pull_back(box, veh, line)
         cw = self.stop_at.get(e.id)
         if cw is not None:
             # A crosswalk at the very start of a short link puts the line back on the edge before.
             line = min(line, cw - veh.length / 2)
         return line
 
+    # --- junctions ---
+
+    def _box_key(self, veh):
+        """(edges, after, lane) of the next junction within reach, or None."""
+        head = (veh.edge, veh.lane) + tuple(veh.route[:6])
+        memo = veh.box_memo
+        if memo is not None and memo[0] == head:
+            reach, key = memo[1], memo[2]
+        else:
+            reach, key = self._next_junction(veh)
+            veh.box_memo = (head, reach, key)
+        if key is None or reach - veh.s > BOX_APPROACH:
+            return None
+        return key
+
+    def _next_junction(self, veh):
+        """(distance from the edge start to the junction, key) for the next junction ahead."""
+        path = [veh.edge] + veh.route
+        dist, lane = 0.0, veh.lane
+        for i, e in enumerate(path[:-1]):
+            if i:
+                lane = entry_lane(path[i - 1], e, lane, path[i + 1], veh.bus)
+            dist += e.length
+            if dist - veh.edge.length > BOX_APPROACH:
+                return dist, None
+            if e.b.id in self.junctions:
+                break
+        else:
+            return dist, None
+        want = turn_lane(e, path[i + 1], lane, veh.bus, route_turn(e, path[i + 1:]))
+        lane = min(lane, e.lanes - 1) if want is None else want
+        edges = [e]
+        for nxt in path[i + 1:]:
+            edges.append(nxt)
+            if nxt.length >= LINK or nxt.b.id not in self.junctions:
+                break
+        j = i + len(edges)
+        after = path[j] if j < len(path) else None
+        return dist, (tuple(edges), after, lane)
+
+    def _update_box(self, veh):
+        """Keep the junction the car is crossing until its tail is out, then look for the next one."""
+        box = veh.box
+        if box is not None and veh.edge is not box.edges[0] and veh.edge.id in box.off:
+            k = box.edges.index(veh.edge)
+            rest = box.edges[k + 1:]
+            if (tuple(veh.route[:len(rest)]) == rest and box.off[veh.edge.id] + veh.s
+                    <= box.end + veh.length / 2):
+                return
+        key = self._box_key(veh)
+        if key is None:
+            veh.box = None
+            return
+        full = key + (veh.kind,)
+        if box is None or box.key != full:
+            box = self.boxes.get(full)
+            if box is None:
+                box = self.boxes[full] = self._build_box(veh, *key)
+            veh.box, veh.box_in = box, None
+        veh.box_line = self._stop_s(box.edges[0], veh)
+
+    def _pull_back(self, box, veh, line):
+        """How far to move the line back so the car waits clear of other approaches' ways.
+
+        Roads meeting at a sharp angle put another way right in front of the usual stop line.
+        """
+        key = (box.key, veh.width, veh.length)
+        pull = self.pulls.get(key)
+        if pull is not None:
+            return pull
+        pull = 0.0
+        anchor = box.edges[0]
+        front = line + veh.length / 2 + 0.5
+        for inc in anchor.b.ins:
+            if inc is anchor:
+                continue
+            for out in successors(inc):
+                for lane in range(inc.lanes):
+                    ghost = Vehicle(inc, inc.length - 1.0, lane, 0.0, (0, 0, 0), None)
+                    ghost.route = self._through_links(out) + list(successors(self._through_links(out)[-1])[:1])
+                    key2 = self._box_key(ghost)
+                    if key2 is None:
+                        continue
+                    full = key2 + (ghost.kind,)
+                    other = self.boxes.get(full)
+                    if other is None:
+                        other = self.boxes[full] = self._build_box(ghost, *key2)
+                    c = self._conflict(box, other, (veh.width + ghost.width) / 2 + BOX_CLEARANCE)
+                    if c is not None and c[0] < front:
+                        pull = max(pull, front - c[0])
+        pull = min(pull, MAX_PULL)
+        self.pulls[key] = pull
+        return pull
+
+    def _build_box(self, veh, edges, after, lane):
+        anchor, out = edges[0], edges[-1]
+        ghost = copy.copy(veh)
+        ghost.edge, ghost.prev = anchor, None
+        ghost.route = list(edges[1:]) + ([after] if after is not None else [])
+        ghost.lane, ghost.lane_pos = lane, float(lane)
+        # From well back on the approach: roads meeting at a sharp angle overlap before the node.
+        ghost.s = d = max(0.0, anchor.length - STOP_ZONE)
+        end = min(CORNER, out.length / 2) + 1.0
+        pts, lanes = [], [lane]
+        for _ in range(400):
+            x, y, _ = ghost.pose()
+            pts.append((d, x, y))
+            if ghost.edge is out and ghost.s >= end:
+                break
+            here = ghost.edge
+            ghost.v = BOX_STEP
+            if not ghost.advance(1.0, 0.0):
+                break
+            if ghost.edge is not here:
+                if ghost.edge not in edges:
+                    break
+                lanes.append(ghost.lane)
+            d += BOX_STEP
+        vmax = anchor.speed
+        for a, b in zip(edges, edges[1:]):
+            vmax = min(vmax, turn_speed(a, b, min(a.speed, b.speed)))
+        return Box((edges, after, lane, veh.kind), edges, pts, lanes, route_turn(anchor, edges[1:]), vmax)
+
+    def _conflict(self, a, b, width):
+        """(a_from, a_to, b_from, b_to) where the two ways come within *width*, or None.
+
+        Ways that join the same lane are merges, and following in one lane is car-following:
+        both are handled elsewhere.
+        """
+        key = (a.key, b.key)
+        if key in self.conflicts:
+            return self.conflicts[key]
+        res = None
+        ab, bb = a.bbox, b.bbox
+        if (a.nodes & b.nodes and ab[0] - width < bb[2] and bb[0] - width < ab[2]
+                and ab[1] - width < bb[3] and bb[1] - width < ab[3]
+                and not any(ea is eb and la == lb for ea, la in zip(a.edges, a.lanes)
+                            for eb, lb in zip(b.edges, b.lanes))):
+            w2 = width * width
+            hits_a, hits_b = [], []
+            for da, xa, ya in a.pts:
+                for db, xb, yb in b.pts:
+                    if (xa - xb) ** 2 + (ya - yb) ** 2 < w2:
+                        hits_a.append(da)
+                        hits_b.append(db)
+            if hits_a:
+                res = (min(hits_a), max(hits_a), min(hits_b), max(hits_b))
+        self.conflicts[key] = res
+        self.conflicts[(b.key, a.key)] = None if res is None else (res[2], res[3], res[0], res[1])
+        return res
+
+    @staticmethod
+    def _progress(veh, box):
+        """Distance from the start of the box's approach edge, negative before it, or None."""
+        if veh.edge.id in box.off:
+            return box.off[veh.edge.id] + veh.s
+        d = veh.edge.length - veh.s
+        for e in veh.route:
+            if e is box.edges[0]:
+                return -d
+            d += e.length
+        return None
+
+    def _inside(self, veh, p):
+        """Past the line, or too close to stop before it."""
+        if veh.box_in is not None:
+            return True
+        box = veh.box
+        to_line = veh.box_line - p
+        if to_line < 0 or veh.cleared_stop is box.edges[0] or veh.committed is box.edges[0] and to_line < 1.0:
+            veh.box_in = self.t
+            return True
+        return veh.reason == "" and veh.v * veh.v / (4 * BRAKE) > to_line
+
+    def _first(self, o, o_in, po, veh, v_in, pv):
+        """Whether *o* goes through before *veh*: inside first, then turning left yields, then arrival."""
+        if o_in != v_in:
+            return o_in
+        if o_in and o.box_in is not None and veh.box_in is not None and o.box_in != veh.box_in:
+            return o.box_in < veh.box_in
+        if o.box.signal and (o.box.turn == TURN_LEFT) != (veh.box.turn == TURN_LEFT):
+            return veh.box.turn == TURN_LEFT
+        to = eta(o.box_line - po, o.v, o.box.vmax)
+        tv = eta(veh.box_line - pv, veh.v, veh.box.vmax)
+        if abs(to - tv) > 0.05:
+            return to < tv
+        return o.serial < veh.serial
+
+    def _junction_wait(self, veh, by_edge):
+        """(distance, reason) to hold before the junction or a crossing path, or None to go."""
+        box = veh.box
+        if box is None:
+            return None
+        pv = self._progress(veh, box)
+        if pv is None:
+            return None
+        v_in = self._inside(veh, pv)
+        to_line = veh.box_line - pv
+        if not v_in and not self._exit_room(veh, box, by_edge):
+            return max(to_line, 0.05), "BOX"
+        best = None
+        for o in self.box_peers.get(box.nodes, self.vehicles):
+            ob = o.box
+            if o is veh or ob is None or not (ob.nodes & box.nodes):
+                continue
+            c = self._conflict(box, ob, (veh.width + o.width) / 2 + BOX_CLEARANCE)
+            if c is None:
+                continue
+            a0, a1, b0, b1 = c
+            if pv > a1 + veh.length / 2:
+                continue
+            po = self._progress(o, ob)
+            if po is None or po > b1 + o.length / 2:
+                continue
+            o_in = self._inside(o, po)
+            # A car held back (at its line, or short of the crossing point) is not in the way yet.
+            if o.reason != "" and o.v < 0.5 and (not o_in or po + o.length / 2 < b0):
+                continue
+            if not self._first(o, o_in, po, veh, v_in, pv):
+                continue
+            if eta(b0 - o.length / 2 - po, o.v, ob.vmax) > eta(a1 + veh.length / 2 - pv, veh.v, box.vmax) + JUNCTION_GAP:
+                continue
+            stop = a0 - veh.length / 2 - 1.0 - pv if v_in else to_line
+            if stop <= 0:
+                continue
+            if best is None or stop < best:
+                best = stop
+        return None if best is None else (max(best, 0.05), "YIELD")
+
+    def _exit_room(self, veh, box, by_edge):
+        """Whether the exit has room for the car past the junction, so it never stops in the box."""
+        out, lane = box.exit, box.exit_lane
+        if out.length < LINK or out is veh.edge:
+            return True
+        need = veh.length + MIN_GAP
+        tail = out.length
+        for o in by_edge.get(out.id, ()):
+            if o is not veh and (o.lane == lane or abs(o.lane_pos - lane) < 0.9) and o.v < EXIT_SLOW:
+                tail = min(tail, o.s - o.length / 2)
+        for e in box.edges[:-1]:
+            for o in by_edge.get(e.id, ()):
+                if (o is not veh and o.box is not None and o.box.exit is out and o.box.exit_lane == lane
+                        and (e is not veh.edge or o.s > veh.s)):
+                    need += o.length + MIN_GAP
+        return tail >= need
+
     def _lane_clear(self, veh, lane, by_edge):
         if abs(veh.lane_pos - veh.lane) > 0.05:
             return False
         if veh.route and veh.edge.length - veh.s < merge_zone(veh):
             return False
-        # Finish a turn before changing lanes.
-        if (veh.prev is not None and veh.s < min(JUNCTION_EXIT, veh.edge.length / 4)
-                and turn_kind(veh.prev, veh.edge) != TURN_THROUGH):
+        # Clear the junction before changing lanes.
+        if veh.prev is not None and veh.s < min(JUNCTION_EXIT, veh.edge.length / 4):
             return False
         for o in by_edge.get(veh.edge.id, ()):
             if o is veh or not (o.lane == lane or abs(o.lane_pos - lane) < 0.9):
@@ -773,7 +1109,7 @@ class Traffic:
         wanted = list(self._merges_ahead(veh))
         if not wanted:
             return None
-        stop = max(0.05, veh.edge.length - veh.s - 1.0)
+        stop = max(0.05, veh.edge.length - veh.s - veh.length / 2 - 0.5)
         keys = []
         for prev, edge, lane, dist in wanted:
             key = (edge.id, lane)
@@ -849,6 +1185,9 @@ class Traffic:
             if wait is not None:
                 line = wait
                 veh.reason = veh.reason or "YIELD"
+        wait = self._junction_wait(veh, by_edge)
+        if wait is not None and (line is None or wait[0] < line):
+            line, veh.reason = wait
         if line is not None and (gap is None or line < gap):
             gap, lead_v = max(line + MIN_GAP - 0.5, 0.05), 0.0
         elif gap is not None and veh.reason in ("", "STOP") and lead_v < 0.5 and gap < 15:
@@ -864,6 +1203,12 @@ class Traffic:
     def _step(self, dt):
         self.t += dt
         by_edge = self._occupancy()
+        for veh in self.vehicles:
+            self._update_box(veh)
+        self.box_peers = {}
+        boxed = [v for v in self.vehicles if v.box is not None]
+        for nodes in {v.box.nodes for v in boxed}:
+            self.box_peers[nodes] = [v for v in boxed if v.box.nodes & nodes]
         accels = [(veh, self._accel(veh, by_edge)) for veh in self.vehicles]
         for veh, a in accels:
             if veh.route and veh.edge.length - veh.s < merge_zone(veh) and veh.needed_lane() is not None:

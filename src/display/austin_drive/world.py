@@ -112,7 +112,7 @@ class Edge:
     def lane_offset(self, lane):
         """Metres to the right of the centreline for *lane* (0 = leftmost)."""
         if self.two_way:
-            return (self.lanes - lane - 0.5) * LANE_WIDTH
+            return (lane + 0.5) * LANE_WIDTH
         return (lane - (self.lanes - 1) / 2) * LANE_WIDTH
 
     def sample(self, s):
@@ -538,11 +538,12 @@ class World:
         return None
 
 
+@lru_cache(maxsize=16384)
 def successors(edge):
     """Edges a car may take after *edge*; U-turns only where nothing else leads on."""
-    outs = [e for e in edge.b.outs if e is not edge.twin]
-    ahead = [e for e in outs if abs(angle_diff(e.start_heading, edge.end_heading)) < U_TURN]
-    return ahead or outs or list(edge.b.outs)
+    outs = tuple(e for e in edge.b.outs if e is not edge.twin)
+    ahead = tuple(e for e in outs if abs(angle_diff(e.start_heading, edge.end_heading)) < U_TURN)
+    return ahead or outs or tuple(edge.b.outs)
 
 
 def _project(edge, x, y):
