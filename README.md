@@ -1,76 +1,96 @@
 # LED Matrix Project
 
-A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles through 34 display features -- games, visualizations, info displays, and video playback. Auto-updates from GitHub, connects to WiFi, and runs unattended from boot. Control is via a USB gamepad and an on-matrix menu.
+A self-managing Raspberry Pi display system for a 64x64 RGB LED matrix. Cycles through 57 display features plus a seasonal holiday slot -- games, visualizations, info displays, and video playback. Auto-updates from GitHub, connects to WiFi, and runs unattended from boot. Control is via a USB gamepad and an on-matrix menu.
 
 ---
 
 ## Features
 
+Screenshots are real 64x64 frames from each mode, rendered headless on the simulator and shown at 3x.
+
 ### Games
-| Feature | Description |
-|---------|-------------|
-| Tic Tac Toe | AI vs AI on a 3x3 grid |
-| Snake | Third-person 3D chase camera, AI demo or gamepad; tap left/right to turn, release to rearm |
-| Pong | AI vs AI with increasing difficulty |
-| Super Breakout | Breakout across four faces of a rotating cube; the ball wraps between faces. AI demo or gamepad |
-| Pinball | Scrolling 64x192 table: bumpers, slings, drop targets, lock and 3-ball multiball, kickback, tilt; self-playing autopilot or flippers on the gamepad |
-| Billiards | 8-ball between two AI players: full rack, fouls and ball in hand, shot planning, match score |
-| Galaga | Classic arcade-style space shooter |
-| Space Invaders | Retro alien invasion game |
-| Tanks | Artillery duel: destructible hills, wind, AI gunners (playable) |
-| Tetris | AI-driven falling blocks with line clears |
-| Star Fox | Self-playing Corneria mission: wingmate fly-in, formations, rings, boss fight, victory flyout; also controller-playable |
-| Zelda Woods | Self-playing forest adventure with village errands, puzzles, sword combat and guardians; progress saves between slots |
+| | Feature | Description |
+|---|---------|-------------|
+| <img src="docs/screenshots/tic_tac_toe.png" width="96"> | Tic Tac Toe | AI vs AI on a 3x3 grid |
+| <img src="docs/screenshots/snake.png" width="96"> | Snake | Third-person 3D chase camera, AI demo or gamepad; tap left/right to turn, release to rearm |
+| <img src="docs/screenshots/pong.png" width="96"> | Pong | AI vs AI with increasing difficulty |
+| <img src="docs/screenshots/super_breakout.png" width="96"> | Super Breakout | Breakout across four faces of a rotating cube; the ball wraps between faces. AI demo or gamepad |
+| <img src="docs/screenshots/pinball.png" width="96"> | Pinball | Scrolling 64x192 table: bumpers, slings, drop targets, lock and 3-ball multiball, kickback, tilt; self-playing autopilot or flippers on the gamepad |
+| <img src="docs/screenshots/billiards.png" width="96"> | Billiards | 8-ball between two AI players: full rack, fouls and ball in hand, shot planning, match score |
+| <img src="docs/screenshots/galaga.png" width="96"> | Galaga | Classic arcade-style space shooter |
+| <img src="docs/screenshots/space_invaders.png" width="96"> | Space Invaders | Retro alien invasion game |
+| <img src="docs/screenshots/missile_command.png" width="96"> | Missile Command | Defend six cities from falling ICBMs and splitting MIRV warheads (playable) |
+| <img src="docs/screenshots/tanks.png" width="96"> | Tanks | Artillery duel: destructible hills, wind, AI gunners (playable) |
+| <img src="docs/screenshots/tetris.png" width="96"> | Tetris | AI-driven falling blocks with line clears |
+| <img src="docs/screenshots/starfox.png" width="96"> | Star Fox | Self-playing Corneria mission: wingmate fly-in, formations, rings, boss fight, victory flyout; also controller-playable |
+| <img src="docs/screenshots/zelda_woods.png" width="96"> | Zelda Woods | Self-playing forest adventure with village errands, puzzles, sword combat and guardians; progress saves between slots |
+| <img src="docs/screenshots/barricade.png" width="96"> | Barricade | Quoridor-style race across a 9x9 board: move a pawn or place a wall each turn (AI demo or playable) |
+| <img src="docs/screenshots/death_ball.png" width="96"> | Death Ball | Two wizards, one ball, floor goals under grates, wrap-around tunnel (playable) |
+| <img src="docs/screenshots/portal_arena.png" width="96"> | Portal Arena | Two-player duel where each player has a gun and a pair of portals (playable) |
+| <img src="docs/screenshots/package_boy.png" width="96"> | Package Boy | A week of deliveries, Paperboy style: land packages on lit porches (playable) |
+| <img src="docs/screenshots/icy_tower.png" width="96"> | Icy Tower | AI climber builds speed for higher jumps and chains multi-floor combos |
+| <img src="docs/screenshots/dungeon.png" width="96"> | Dungeon | Self-playing isometric dungeon crawl with a torch-carrying knight on generated floors |
 
 **Zelda Woods (work in progress)** is a self-playing forest adventure under **Demos > GAME DEMOS > ZELDA WOODS** and **Lock Demo > ZELDA WOODS**. The current slice contains 5m57s of normal-speed adventuring: village errands, Lost Woods, Brook Crossing, a Sawmill log puzzle, Watchwood light routing, a stone/sluice shrine, guardian and treant encounters, and a return-home resolution. It is not yet the planned 20-minute first chapter. Progress saves between normal carousel slots and restarts; Lock Demo continues through the slice and repeats after its ending. The new entry joins the carousel through the existing registry sync; no local display settings need replacing.
 
 ### Visual Effects
-| Feature | Description |
-|---------|-------------|
-| Fire | Realistic fire simulation |
-| Plasma | Color plasma waves |
-| Matrix Rain | Falling green characters |
-| Starfield | 3D starfield flythrough |
-| Game of Life | Conway's cellular automata |
-| Rainbow Waves | Flowing rainbow patterns |
-| Lava Lamp | Fluid lava lamp simulation |
-| Living World | Procedural village sim with day/night, weather, villagers |
-| Wireframe | Rotating 3D wireframe objects |
-| Maze 3D | First-person 3D maze |
-| Terrain Ball | Ball rolling on procedural terrain |
+| | Feature | Description |
+|---|---------|-------------|
+| <img src="docs/screenshots/fire.png" width="96"> | Fire | Realistic fire simulation |
+| <img src="docs/screenshots/plasma.png" width="96"> | Plasma | Color plasma waves |
+| <img src="docs/screenshots/matrix_rain.png" width="96"> | Matrix Rain | Falling green characters |
+| <img src="docs/screenshots/starfield.png" width="96"> | Starfield | 3D starfield flythrough |
+| <img src="docs/screenshots/game_of_life.png" width="96"> | Game of Life | Conway's cellular automata |
+| <img src="docs/screenshots/rainbow_waves.png" width="96"> | Rainbow Waves | Flowing rainbow patterns |
+| <img src="docs/screenshots/lava_lamp.png" width="96"> | Lava Lamp | Fluid lava lamp simulation |
+| <img src="docs/screenshots/living_world.png" width="96"> | Living World | Procedural village sim with day/night, weather, villagers |
+| <img src="docs/screenshots/wireframe.png" width="96"> | Wireframe | Rotating 3D wireframe objects |
+| <img src="docs/screenshots/maze_3d.png" width="96"> | Maze 3D | First-person 3D maze |
+| <img src="docs/screenshots/terrain_ball.png" width="96"> | Terrain Ball | Ball rolling on procedural terrain |
+| <img src="docs/screenshots/fractal.png" width="96"> | Fractal | Mandelbrot dive and other fractal scenes joined by crossfades |
+| <img src="docs/screenshots/fish_tank.png" width="96"> | Fish Tank | Aquarium with swimming fish, rising bubbles and swaying plants |
+| <img src="docs/screenshots/dvd_logo.png" width="96"> | DVD Logo | The bouncing screensaver logo; changes colour on every bounce |
+| <img src="docs/screenshots/rubiks_cube.png" width="96"> | Rubik's Cube | A cube scrambled, then really solved layer by layer, with the move ticker |
+| <img src="docs/screenshots/ring_world.png" width="96"> | Ring World | A flight to Niven's Ringworld: the ring from outside, then the arch from its surface |
+| <img src="docs/screenshots/austin_drive.png" width="96"> | Austin Drive | A self-driving car tours downtown Austin on real OpenStreetMap roads, with traffic lights, crosswalks, NPC traffic and pedestrians |
 
 ### Holidays
 One carousel slot plays a random scene from the holiday in progress, or the next one coming up. Set `"holiday_override": "christmas"` in `config/config.json` to preview a holiday out of season.
 
-| Holiday | Scenes |
-|---------|--------|
-| Valentine's Day (Feb 1-14) | Cupid shoots an arrow through a beating heart that fills red, with a candy-heart message |
-| St. Patrick's Day (Mar 1-17) | A rainbow paints itself into a pot of gold; coins slide down and a leprechaun tips his hat |
-| Easter (two weeks up to Easter Sunday) | The Easter Bunny hides painted eggs in a meadow; one hatches a chick wearing its shell |
-| Fourth of July (Jun 28-Jul 5) | A waving Stars and Stripes in front of red, white and blue fireworks over a sparkler crowd |
-| Halloween (Oct) | Carved jack-o'-lantern, dancing skeleton, giant staring eye |
-| Thanksgiving (Nov 1 to Thanksgiving Day) | A turkey struts through an autumn field, fans its tail and gobbles |
-| Christmas (Dec 1-26) | Santa's sleigh over a snowy town dropping presents down chimneys; a snowman that builds itself |
-| New Year (Dec 27-Jan 2) | Fireworks over a skyline with a HAPPY NEW YEAR finale; Times Square ball drop countdown |
+| | Holiday | Scenes |
+|---|---------|--------|
+| <img src="docs/screenshots/cupid.png" width="96"> | Valentine's Day (Feb 1-14) | Cupid shoots an arrow through a beating heart that fills red, with a candy-heart message |
+| <img src="docs/screenshots/pot_of_gold.png" width="96"> | St. Patrick's Day (Mar 1-17) | A rainbow paints itself into a pot of gold; coins slide down and a leprechaun tips his hat |
+| <img src="docs/screenshots/egg_hunt.png" width="96"> | Easter (two weeks up to Easter Sunday) | The Easter Bunny hides painted eggs in a meadow; one hatches a chick wearing its shell |
+| <img src="docs/screenshots/flag_wave.png" width="96"> | Fourth of July (Jun 28-Jul 5) | A waving Stars and Stripes in front of red, white and blue fireworks over a sparkler crowd |
+| <img src="docs/screenshots/pumpkin.png" width="96"> <img src="docs/screenshots/skeleton.png" width="96"> <img src="docs/screenshots/big_eye.png" width="96"> | Halloween (Oct) | Carved jack-o'-lantern, dancing skeleton, giant staring eye |
+| <img src="docs/screenshots/turkey.png" width="96"> | Thanksgiving (Nov 1 to Thanksgiving Day) | A turkey struts through an autumn field, fans its tail and gobbles |
+| <img src="docs/screenshots/santa_sleigh.png" width="96"> <img src="docs/screenshots/snowman.png" width="96"> | Christmas (Dec 1-26) | Santa's sleigh over a snowy town dropping presents down chimneys; a snowman that builds itself |
+| <img src="docs/screenshots/fireworks.png" width="96"> <img src="docs/screenshots/ball_drop.png" width="96"> | New Year (Dec 27-Jan 2) | Fireworks over a skyline with a HAPPY NEW YEAR finale; Times Square ball drop countdown |
 
 ### Info Displays
-| Feature | Description |
-|---------|-------------|
-| Time Display | Digital + analog clock with rainbow colors |
-| Bitcoin Price | Live BTC/USD from CoinDesk API |
-| Weather | Current conditions and forecast |
-| Stock Ticker | Scrolling stock prices |
-| S&P 500 Heatmap | Color-coded sector performance |
-| Binary Clock | Time in binary representation |
-| Base 6 Clock | Senary time display (Project Hail Mary inspired) |
-| Hail Mary Clock | Book-accurate Eridian symbols, 40-hour day, astrophage glow |
-| Countdown | Timer with custom target date |
-| Text Scroller | Scrolling custom messages |
-| QR Code | Display QR codes for URLs |
-| GitHub Stats | Repository statistics display |
-| Slideshow | Cycle through custom images |
-| Logo Display | Custom logo rendering |
-| System Stats | Live CPU, RAM, temperature bars with hostname/IP |
+| | Feature | Description |
+|---|---------|-------------|
+| <img src="docs/screenshots/time_display.png" width="96"> | Time Display | Digital + analog clock with rainbow colors |
+| <img src="docs/screenshots/month_calendar.png" width="96"> | Month Calendar | Date header, a themed animation for each month, and a dot-grid calendar |
+| <img src="docs/screenshots/bitcoin_price.png" width="96"> | Bitcoin Price | Live BTC/USD from CoinDesk API |
+| <img src="docs/screenshots/weather.png" width="96"> | Weather | Current conditions and forecast |
+| <img src="docs/screenshots/stock_ticker.png" width="96"> | Stock Ticker | Scrolling stock prices |
+| | S&P 500 Heatmap | Color-coded sector performance (needs live quotes) |
+| <img src="docs/screenshots/flight_radar.png" width="96"> | Flight Radar | Radar scope of real aircraft overhead on a street-map underlay |
+| <img src="docs/screenshots/rain_radar.png" width="96"> | Rain Radar | Animated precipitation radar over the local street map |
+| <img src="docs/screenshots/moon_tracker.png" width="96"> | Moon Tracker | Animated orrery: the Sun, planets and Moon at their relative speeds |
+| <img src="docs/screenshots/binary_clock.png" width="96"> | Binary Clock | Time in binary representation |
+| <img src="docs/screenshots/base6_clock.png" width="96"> | Base 6 Clock | Senary time display (Project Hail Mary inspired) |
+| <img src="docs/screenshots/hail_mary_clock.png" width="96"> | Hail Mary Clock | Book-accurate Eridian symbols, 40-hour day, astrophage glow |
+| <img src="docs/screenshots/countdown.png" width="96"> | Countdown | Timer with custom target date |
+| <img src="docs/screenshots/text_scroller.png" width="96"> | Text Scroller | Scrolling custom messages |
+| <img src="docs/screenshots/qr_code.png" width="96"> | QR Code | Display QR codes for URLs |
+| <img src="docs/screenshots/github_stats.png" width="96"> | GitHub Stats | Repository statistics display |
+| | Album Art | Album cover slideshow from the iTunes Search API, cached for offline use |
+| | Slideshow | Cycle through custom images |
+| <img src="docs/screenshots/logo_wholefoods.png" width="96"> | Logo Display | Custom logo rendering |
+| <img src="docs/screenshots/system_stats.png" width="96"> | System Stats | Live CPU, RAM, temperature bars with hostname/IP |
 
 ### Video
 | Feature | Description |
