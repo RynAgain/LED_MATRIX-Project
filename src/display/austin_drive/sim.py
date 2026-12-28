@@ -13,6 +13,9 @@ BRAKE = 2.5
 HEADWAY = 1.2
 MIN_GAP = 2.5
 STOP_BACK = 3.0
+STOP_ZONE = 25.0
+CROSSWALK_STOP = 4.0
+JUNCTION_EXIT = 6.0
 STOP_SIGN_WAIT = 1.2
 LOOKAHEAD = 90.0
 LANE_CHANGE_RATE = 0.6
@@ -197,22 +200,28 @@ class Vehicle:
 
     # --- driving ---
 
-    def needed_lane(self):
-        """Lane the next maneuver needs on this edge, or None when the current lane will do."""
+    def _turn_lane(self):
+        """Lane the next maneuver needs on this edge, or None for any lane that goes that way."""
         if not self.route:
             return None
         lane = min(self.lane, self.edge.lanes - 1)
-        tl = turn_lane(self.edge, self.route[0], lane, self.bus, route_turn(self.edge, self.route))
-        return None if tl == lane else tl
+        return turn_lane(self.edge, self.route[0], lane, self.bus, route_turn(self.edge, self.route))
+
+    def needed_lane(self):
+        """Lane to move to for the next maneuver, or None when the current lane will do."""
+        tl = self._turn_lane()
+        return None if tl == min(self.lane, self.edge.lanes - 1) else tl
 
     def target_lane(self):
         """Next lane to move into: one lane at a time toward the lane the route needs."""
         edge = self.edge
         lane = min(self.lane, edge.lanes - 1)
         want = lane
-        need = self.needed_lane()
-        if need is not None and edge.length - self.s <= LANE_CHANGE_ZONE + (abs(need - lane) - 1) * LANE_SPAN:
-            want = need
+        need = self._turn_lane()
+        zone = LANE_CHANGE_ZONE + max(0, abs(need - lane) - 1) * LANE_SPAN if need is not None else LANE_CHANGE_ZONE
+        if self.route and edge.length - self.s <= zone:
+            # Includes staying put: a kerb bus lane may be the lane to turn right from.
+            want = lane if need is None else need
         elif lane in edge.bus and not self.bus:
             want = min(edge.general_lanes(), key=lambda k: abs(k - lane))
         elif self.bus and edge.bus and lane not in edge.bus:
@@ -414,6 +423,14 @@ class Traffic:
         # Nearest first: the stop line is the first crossing ahead with someone on it.
         for items in self.crossings.values():
             items.sort(key=lambda item: item[0])
+        # Signals and stop signs hold traffic back of the crosswalk in front of the junction,
+        # far enough that walkers still step out in front of the stopped car.
+        self.stop_at = {}
+        for eid, items in self.crossings.items():
+            length = self.world.edges[eid].length
+            near = [cs for cs, _ in items if cs > length - STOP_ZONE]
+            if near:
+                self.stop_at[eid] = min(near) - CROSSWALK_STOP
 
     def _index_stops(self):
         """OSM bus stops snapped to the kerb side of the edge they serve: {edge id: [s]}."""
@@ -663,13 +680,17 @@ class Traffic:
                 veh.reason = "PED"
                 return walk
             node = e.b
-            to_line = dist + e.length - STOP_BACK
+            to_line = dist + self._stop_s(e, veh)
             inside = node.signal and e.a.controller is not None and e.a.controller == node.controller
             if node.signal and not inside:
                 state = world.signal_state(node, e.end_heading, self.t)
                 if state == "red" and veh.committed is not e:
-                    veh.reason = "RED"
-                    return to_line
+                    if to_line < -1.0:
+                        # Already past the line (e.g. spawned there): clear the junction, don't stop in it.
+                        veh.committed = e
+                    else:
+                        veh.reason = "RED"
+                        return to_line
                 if state == "yellow":
                     if veh.committed is e or (to_line < veh.v ** 2 / (2 * BRAKE) + 1.0):
                         veh.committed = e
@@ -679,7 +700,7 @@ class Traffic:
                 if state == "green" and to_line < 0:
                     veh.committed = e
             elif node.stop and veh.cleared_stop is not e:
-                if e is veh.edge and to_line < 1.5 and veh.v < 0.3:
+                if to_line < 1.5 and veh.v < 0.3:
                     if veh.stop_wait >= STOP_SIGN_WAIT:
                         veh.cleared_stop = e
                         dist += e.length
@@ -689,10 +710,23 @@ class Traffic:
             dist += e.length
         return None
 
+    def _stop_s(self, e, veh):
+        """Where on *e* the car's centre stops for a signal or stop sign."""
+        line = e.length - STOP_BACK
+        cw = self.stop_at.get(e.id)
+        if cw is not None:
+            # A crosswalk at the very start of a short link puts the line back on the edge before.
+            line = min(line, cw - veh.length / 2)
+        return line
+
     def _lane_clear(self, veh, lane, by_edge):
         if abs(veh.lane_pos - veh.lane) > 0.05:
             return False
         if veh.route and veh.edge.length - veh.s < merge_zone(veh):
+            return False
+        # Finish a turn before changing lanes.
+        if (veh.prev is not None and veh.s < min(JUNCTION_EXIT, veh.edge.length / 4)
+                and turn_kind(veh.prev, veh.edge) != TURN_THROUGH):
             return False
         for o in by_edge.get(veh.edge.id, ()):
             if o is veh or not (o.lane == lane or abs(o.lane_pos - lane) < 0.9):

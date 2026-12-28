@@ -326,6 +326,62 @@ class TestDriving:
         assert min(speeds_near_line) < 0.3
         assert tr.ego.edge is not e
 
+    def test_stops_back_of_the_crosswalk_at_a_red(self):
+        data = block_data()
+        data["crossings"] = [[195 * 2, 0, 2, 0]]
+        w = World(data)
+        e = edge_between(w, 0, 1)
+        tr = solo(w, e, route=[edge_between(w, 1, 2)])
+        (cross_s, cw), = tr.crossings[e.id]
+        with patch.object(w, "signal_state", return_value="red"):
+            for _ in range(int(60 / 0.05)):
+                tr.step(0.05)
+        front = tr.ego.s + CAR_LENGTH / 2
+        assert tr.ego.v < 0.05 and tr.ego.reason == "RED"
+        assert front < cross_s - cw.width / 2 or front < cross_s - sim_mod.CROSS_BACK
+        assert cross_s - sim_mod.CROSSWALK_STOP - 1.0 < front
+
+    def test_stop_sign_stop_is_back_of_the_crosswalk_too(self):
+        data = block_data(signal=False, stop=True)
+        data["crossings"] = [[195 * 2, 0, 2, 0]]
+        w = World(data)
+        e = edge_between(w, 0, 1)
+        tr = solo(w, e, route=[edge_between(w, 1, 2), edge_between(w, 2, 3)])
+        (cross_s, _cw), = tr.crossings[e.id]
+        stops = []
+        for _ in range(int(40 / 0.05)):
+            tr.step(0.05)
+            if tr.ego.edge is e and tr.ego.v < 0.05 and tr.ego.reason == "STOP":
+                stops.append(tr.ego.s + CAR_LENGTH / 2)
+        assert stops and max(stops) < cross_s - sim_mod.CROSS_BACK
+        assert tr.ego.edge is not e
+
+    def test_car_already_past_the_line_on_red_clears_the_junction(self, block):
+        e = edge_between(block, 0, 1)
+        tr = solo(block, e, s=e.length - 1.0, v=3.0, route=[edge_between(block, 1, 2)])
+        with patch.object(block, "signal_state", return_value="red"):
+            for _ in range(int(3 / 0.05)):
+                tr.step(0.05)
+        assert tr.ego.edge is not e
+
+    def test_keeps_a_kerb_bus_lane_it_turns_right_from(self):
+        w = World(block_data(lanes=2))
+        e, right = edge_between(w, 2, 1), edge_between(w, 1, 4)
+        e.bus = (1,)
+        tr = solo(w, e, s=e.length - 60.0, lane=1, v=10.0, route=[right])
+        assert tr.ego.needed_lane() is None
+        assert turn_kind(e, right) == TURN_RIGHT and tr.ego.target_lane() == 1
+
+    def test_no_lane_change_while_still_in_the_turn(self):
+        w = World(block_data(lanes=2))
+        inc, out = edge_between(w, 0, 1), edge_between(w, 1, 4)
+        tr = solo(w, out, s=2.0, lane=1, v=5.0, route=[edge_between(w, 4, 5), edge_between(w, 5, 0)])
+        tr.ego.prev = inc
+        by = tr._occupancy()
+        assert not tr._lane_clear(tr.ego, 0, by)
+        tr.ego.s = 30.0
+        assert tr._lane_clear(tr.ego, 0, by)
+
     def test_follows_a_stopped_car_without_touching_it(self, block):
         e = edge_between(block, 0, 1)
         tr = solo(block, e, v=10.0, route=[edge_between(block, 1, 2)])
