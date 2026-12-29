@@ -884,14 +884,17 @@ def main():
     except Exception as e:
         logger.warning("Boot screen failed (non-fatal): %s", e)
 
-    _sd_notify("READY=1")
+    from src.simulator.matrix import RGBMatrix as SimRGBMatrix
+    simulated = isinstance(getattr(matrix, "_matrix", matrix), SimRGBMatrix)
+    _sd_notify("READY=1\nSTATUS=%s" % ("simulator" if simulated else "matrix"))
 
     # Now do the slower startup tasks (WiFi, config)
     logger.info("Checking WiFi connectivity...")
-    if ensure_wifi():
-        logger.info("WiFi connectivity confirmed")
-    else:
-        logger.warning("WiFi connection failed - some features may not work")
+    # Bounded: retrying a network that refuses us takes minutes without a frame,
+    # which the systemd watchdog would answer with a restart, forever.
+    wifi_thread = threading.Thread(target=ensure_wifi, daemon=True)
+    wifi_thread.start()
+    wifi_thread.join(timeout=45)
 
     # Load configuration
     config = load_config()

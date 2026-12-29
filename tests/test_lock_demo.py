@@ -391,11 +391,15 @@ class TestLockedMode:
         assert not t.is_alive(), "run() never exited"
         assert sm.mode is AppMode.IDLE
 
-    def test_locked_is_not_safe_for_auto_restart(self, config):
+    def test_locked_counts_as_busy_for_the_updater(self, config, monkeypatch):
         """The updater must not restart the service mid-lock."""
+        busy = []
+        monkeypatch.setattr("src.app_state.set_busy", busy.append)
         sm = make_sm(FakeController(), config)
         sm.mode = AppMode.LOCKED
-        assert sm._safe_to_restart() is False
+        monkeypatch.setattr(sm, "_run_locked", sm._shutdown.set)
+        sm.run()
+        assert busy == [True]
 
     def test_input_watcher_polls_in_locked_mode(self, config):
         """START during LOCKED must request the menu -- the escape hatch."""

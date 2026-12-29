@@ -103,7 +103,7 @@ One carousel slot plays a random scene from the holiday in progress, or the next
 | Boot Screen | Animated startup sequence (ring burst + loading bar) |
 | System Stats | CPU/RAM/temp bar graphs + hostname/IP on the matrix |
 | Gamepad Control | On-matrix menu, playable games, and settings via a USB gamepad |
-| Auto-Updater | Git-based updates every 30 min with auto-repair for corrupt repos |
+| Auto-Updater | Updates every 30 min, undoes updates that do not work, repairs a broken display |
 | Night Mode | Scheduled brightness + feature restrictions |
 
 ---
@@ -270,7 +270,8 @@ LED_MATRIX-Project/
     images/                # Custom images for slideshow
   scripts/                 # Operational scripts
     install.sh             # One-time Raspberry Pi setup
-    update.sh              # Called by systemd timer for auto-updates
+    updater.py             # Updates and repairs the display (see How Auto-Update Works)
+    update.sh              # Update now, by hand
     configure_matrix.sh    # Interactive hardware configuration wizard
     troubleshoot.sh        # System diagnostic tool
   services/                # systemd unit files
@@ -288,7 +289,7 @@ LED_MATRIX-Project/
       living_world/        # Procedural village simulation (multi-file)
     simulator/             # Pygame LED matrix emulator (dev only)
     wifi/                  # WiFi connection manager (nmcli)
-    updater/               # Git-based auto-updater
+    updater/               # Starts the updater service and reads its progress
   downloaded_videos/       # Video cache (persists across reboots)
   rgbmatrix/               # RGB LED matrix Cython bindings (optimized SetImage pipeline)
   tests/                   # Test suite (runs without Pi hardware)
@@ -442,28 +443,30 @@ Tests cover the simulator API, config validation, display modules, the input/con
 
 ## How Auto-Update Works
 
-1. A systemd timer fires every 30 minutes (and 2 minutes after boot)
-2. Ensures WiFi connectivity
-3. Runs `git fetch` + `git pull --ff-only` from the configured branch
-5. Detects and auto-repairs corrupt Git objects (`prune`, `gc`, `fsck`)
-6. Installs any new Python dependencies
-7. Restarts the display service
-8. All activity logged to `logs/updater.log`
+One service, `led-matrix-updater`, does all updating. A timer starts it every 30 minutes (and 2 minutes after boot), the display starts it after each demo cycle, and so does **Settings > Update**.
 
-Code-only changes (new features, bug fixes) are picked up automatically. Changes to systemd service files require re-running `sudo bash scripts/install.sh`.
+Each run:
 
-### Git Auto-Repair
+1. Checks that the display is running and drawing. If not, it repairs it, with or without internet.
+2. Looks for a newer version on the branch named by `github_branch` in `config/config.json` (or `main` if that branch is gone).
+3. Installs new Python packages into a copy of `venv`, so a failed install changes nothing.
+4. Switches version and watches the display for a minute. If it does not keep drawing, the previous version, packages and settings are put back, and that version is skipped until a newer one is pushed.
 
-If `git fetch` fails due to corrupt loose objects (common on Pi after power loss), the updater automatically:
-1. Runs `git prune` to remove unreachable objects
-2. Runs `git gc` to repack the object database
-3. Runs `git fsck` to verify integrity
-4. Retries the fetch/pull cycle
+Updates wait while a game or the menu is open, unless you choose Update yourself. Your settings in `config/` are kept, including Wi-Fi and controller calibration.
 
-A manual emergency repair script is also available:
+The updater runs from `/usr/local/lib/led-matrix`, outside this folder. Its replacement is installed only after the version that ships it has passed the check.
+
+To switch an existing Pi to this updater, run this once from the project folder:
+
 ```bash
-sudo bash scripts/repair.sh
+sudo python3 scripts/updater.py install "$PWD"
 ```
+
+To stop the display without the updater starting it again, use `sudo systemctl stop led-matrix`.
+
+### If the matrix is dark
+
+Put the SD card in a computer and open `led-matrix-status.txt` on the boot partition. It has the last result, version and error. On the Pi, see `logs/updater.log`.
 
 ---
 

@@ -290,55 +290,9 @@ log_info "Logs directory ready"
 STEP=$((STEP + 1))
 log_info "Step $STEP/$TOTAL_STEPS: Installing systemd services..."
 
-install -m 755 "$PROJECT_ROOT/scripts/led-matrix-find.sh" /usr/local/bin/led-matrix-find
-
-# Display service (runs as root for GPIO/hardware access)
-# The root-run service uses git in this user-owned repo (menu UPDATE,
-# git-describe versioning); register it as a system-level safe.directory
-# so git >= 2.35.2 does not refuse with "dubious ownership".
-if ! git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$PROJECT_ROOT"; then
-    git config --system --add safe.directory "$PROJECT_ROOT" || true
-fi
-cp "$PROJECT_ROOT/services/led-matrix.service" /etc/systemd/system/led-matrix.service
-sed -i "s|/home/ryn/LED_MATRIX-Project|$PROJECT_ROOT|g" /etc/systemd/system/led-matrix.service
-sed -i "s|HOME=/home/ryn|HOME=$ACTUAL_HOME|g" /etc/systemd/system/led-matrix.service
-# NOTE: Display service intentionally runs as root (required by rpi-rgb-led-matrix for GPIO)
-
-# Updater service
-cp "$PROJECT_ROOT/services/led-matrix-updater.service" /etc/systemd/system/led-matrix-updater.service
-sed -i "s|/home/ryn/LED_MATRIX-Project|$PROJECT_ROOT|g" /etc/systemd/system/led-matrix-updater.service
-sed -i "s|User=ryn|User=$ACTUAL_USER|g" /etc/systemd/system/led-matrix-updater.service
-sed -i "s|Group=ryn|Group=$ACTUAL_USER|g" /etc/systemd/system/led-matrix-updater.service
-sed -i "s|HOME=/home/ryn|HOME=$ACTUAL_HOME|g" /etc/systemd/system/led-matrix-updater.service
-
-# Updater timer
-cp "$PROJECT_ROOT/services/led-matrix-updater.timer" /etc/systemd/system/led-matrix-updater.timer
-
-# Reload and enable
-systemctl daemon-reload
-systemctl enable led-matrix.service
-systemctl enable led-matrix-updater.timer
+python3 "$PROJECT_ROOT/scripts/updater.py" install "$PROJECT_ROOT" --no-start
 
 log_info "Systemd services installed and enabled"
-
-# ---------------------------------------------------------------------------
-# Sudoers: Allow the updater user to restart services without a password
-# ---------------------------------------------------------------------------
-SUDOERS_FILE="/etc/sudoers.d/led-matrix-updater"
-if [ ! -f "$SUDOERS_FILE" ] || ! grep -q "$ACTUAL_USER" "$SUDOERS_FILE" 2>/dev/null; then
-    cat > "$SUDOERS_FILE" <<EOF
-# Allow LED Matrix updater to restart services without password prompt
-$ACTUAL_USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart led-matrix.service
-$ACTUAL_USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl start led-matrix.service
-$ACTUAL_USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl stop led-matrix.service
-$ACTUAL_USER ALL=(ALL) NOPASSWD: /usr/bin/systemctl daemon-reload
-$ACTUAL_USER ALL=(ALL) NOPASSWD: $PROJECT_ROOT/scripts/install-service-files.sh
-EOF
-    chmod 440 "$SUDOERS_FILE"
-    log_info "Sudoers file created: $ACTUAL_USER can restart services without password"
-else
-    log_info "Sudoers file already configured for $ACTUAL_USER"
-fi
 
 # ---------------------------------------------------------------------------
 # Step N+3: Configure WiFi (optional prompt)

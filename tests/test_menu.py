@@ -987,10 +987,9 @@ class TestForceUpdate:
         # The update screen called sleep (showing messages).
         assert len(sleeps) >= 1
 
-    def test_update_graceful_on_windows(self, config, monkeypatch):
-        """On non-Linux, update shows PI ONLY message (no crash)."""
+    def test_update_graceful_off_the_pi(self, config, monkeypatch):
+        """Outside the Pi service, update shows PI ONLY (no crash)."""
         import src.menu.update_screen as update_mod
-        monkeypatch.setattr(update_mod.platform, "system", lambda: "Windows")
         monkeypatch.setattr(update_mod.time, "sleep", lambda s: None)
 
         menu = _make_menu(config)

@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PLACEHOLDER = "/home/ryn/LED_MATRIX-Project"
-UNITS = {"led-matrix.service": "start.sh", "led-matrix-updater.service": "update.sh"}
+UNITS = {"led-matrix.service": "start.sh", "led-matrix-updater.service": "updater.py"}
 
 pytestmark = pytest.mark.skipif(os.name == "nt" or not shutil.which("bash"), reason="needs bash")
 
@@ -22,7 +22,8 @@ def _repo(path):
     (path / ".git").mkdir()
     (path / "scripts").mkdir()
     for name in UNITS.values():
-        (path / "scripts" / name).write_text('echo "RAN $0 IN $PWD"\n')
+        (path / "scripts" / name).write_text(
+            'print("RAN", __file__)\n' if name.endswith(".py") else 'echo "RAN $0"\n')
     return path
 
 
@@ -36,11 +37,12 @@ def env(tmp_path):
     return {**os.environ, "PATH": "%s:%s" % (bin_dir, os.environ["PATH"])}
 
 
-def _start(unit, saved, search, env):
+def _start(unit, saved, search, env, lib="/missing"):
     """Run a unit's ExecStart the way systemd does ($$ is a literal $)."""
     text = (ROOT / "services" / unit).read_text()
     script = re.search(r"^ExecStart=/bin/bash -c '(.*)'$", text, re.M).group(1)
     script = script.replace("$$", "$").replace(PLACEHOLDER, str(saved)).replace(
+        "/usr/local/lib/led-matrix", str(lib)).replace(
         "/usr/local/bin/led-matrix-find",
         'bash "%s" "%s"' % (ROOT / "scripts/led-matrix-find.sh", search))
     return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
@@ -50,7 +52,7 @@ def _start(unit, saved, search, env):
 def test_saved_location_is_used_without_searching(unit, tmp_path, env):
     repo = _repo(tmp_path / "disk" / "matrix")
     result = _start(unit, repo, tmp_path / "missing", env)
-    assert "RAN %s/scripts/%s IN" % (repo, UNITS[unit]) in result.stdout
+    assert "RAN %s/scripts/%s" % (repo, UNITS[unit]) in result.stdout
     assert "led-matrix-find" not in result.stderr
 
 
@@ -58,7 +60,7 @@ def test_saved_location_is_used_without_searching(unit, tmp_path, env):
 def test_moved_and_renamed_repo_is_found(unit, tmp_path, env):
     repo = _repo(tmp_path / "disk" / "some where" / "deep" / "renamed")
     result = _start(unit, tmp_path / "old", tmp_path / "disk", env)
-    assert "RAN %s/scripts/%s IN" % (repo, UNITS[unit]) in result.stdout
+    assert "RAN %s/scripts/%s" % (repo, UNITS[unit]) in result.stdout
 
 
 @pytest.mark.parametrize("count", [0, 2])
@@ -69,6 +71,18 @@ def test_missing_or_duplicate_repo_is_a_clear_error(count, tmp_path, env):
     result = _start("led-matrix.service", tmp_path / "old", tmp_path / "disk", env)
     assert result.returncode == 1 and "RAN" not in result.stdout
     assert "found %d" % count in result.stderr
+
+
+def test_previous_updater_takes_over_when_the_installed_one_fails(tmp_path, env):
+    repo = _repo(tmp_path / "matrix")
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "updater.py").write_text("raise SystemExit(1)")
+    (lib / "updater.prev.py").write_text("import sys; print('PREV', *sys.argv[1:])")
+    result = _start("led-matrix-updater.service", repo, tmp_path, env, lib)
+    assert result.stdout == "PREV run %s\n" % repo
+    (lib / "updater.py").write_text("print('CURRENT')")
+    assert _start("led-matrix-updater.service", repo, tmp_path, env, lib).stdout == "CURRENT\n"
 
 
 def test_updater_can_execute_the_service_installer():

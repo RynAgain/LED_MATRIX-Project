@@ -71,8 +71,11 @@ config/.backup/
 # Agent/editor scratch data (runtime DBs, embeddings, conversation state)
 .agent/
 
-# Auto-updater failure counter (runtime state, never commit)
-.update_failures
+# Updater work folders
+venv.next/
+venv.prev/
+.git.fresh/
+.git.broken/
 
 # Zelda preview and live-demo runtime saves
 config/zelda_campaign_save.json

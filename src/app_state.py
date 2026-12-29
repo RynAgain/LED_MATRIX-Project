@@ -59,6 +59,7 @@ except ImportError:  # pragma: no cover - all supported versions have Protocol
 
 from src.display._shared import request_stop, clear_stop, should_stop
 from src.input import Button, EventType, wants_quit
+from src.updater import request_update, set_busy
 
 logger = logging.getLogger(__name__)
 
@@ -274,8 +275,7 @@ class DemoCarousel:
     """
 
     def __init__(self, matrix, config: dict, shutdown_event: threading.Event,
-                 menu_requested: Optional[Callable[[], bool]] = None,
-                 can_restart: Optional[Callable[[], bool]] = None):
+                 menu_requested: Optional[Callable[[], bool]] = None):
         """
         :param matrix: the shared RGBMatrix (or simulator / proxy).
         :param config: the current parsed ``config.json`` dict.
@@ -288,11 +288,6 @@ class DemoCarousel:
         self.config = config or {}
         self._shutdown = shutdown_event
         self._menu_requested = menu_requested or (lambda: False)
-        # Gate for the auto-updater's service restart: the state machine
-        # passes "only while IDLE" so an update never kills an active
-        # menu/game session. Standalone carousel defaults to always-OK.
-        self._can_restart = can_restart or (lambda: True)
-        self._update_thread: Optional[threading.Thread] = None
         self._refresh_enabled()
 
     def _refresh_enabled(self) -> None:
@@ -395,44 +390,11 @@ class DemoCarousel:
                 # Interruptible so a START press / shutdown is still responsive.
                 self._shutdown.wait(timeout=30)
 
-            # Check for updates in the background at the end of each cycle.
-            # Non-blocking: runs in a daemon thread so the next cycle starts
-            # immediately. Only one update check runs at a time.
             self._trigger_update_check()
 
     def _trigger_update_check(self) -> None:
-        """Kick off a background update check if one isn't already running.
-
-        This is non-blocking -- the update check runs in a daemon thread.
-        If the check finds an update, AutoUpdater handles the pull + restart
-        of the display service (which restarts the whole process cleanly).
-        """
-        if self._update_thread is not None and self._update_thread.is_alive():
-            logger.debug("Update check already in progress, skipping")
-            return
-
-        def _do_update_check():
-            try:
-                from src.updater.auto_update import AutoUpdater
-                updater = AutoUpdater()
-                if updater.fetch_remote() and updater.has_updates():
-                    if not self._can_restart():
-                        # User is in the menu or a game -- applying the
-                        # update would restart the service under them.
-                        # Defer; the next idle cycle will retry.
-                        logger.info("Update available but user is active; deferring")
-                        return
-                    logger.info("Update available at end of demo cycle, applying...")
-                    updater.pull_updates()
-                    updater.install_dependencies()
-                    updater.restart_display_service()
-                else:
-                    logger.debug("No updates available (end-of-cycle check)")
-            except Exception as e:  # noqa: BLE001
-                logger.debug("Background update check failed (non-fatal): %s", e)
-
-        self._update_thread = threading.Thread(target=_do_update_check, daemon=True)
-        self._update_thread.start()
+        """Start the updater service; it waits by itself while someone is playing."""
+        request_update()
 
 
 # ---------------------------------------------------------------------------
@@ -502,17 +464,7 @@ class AppStateMachine:
         self._carousel = DemoCarousel(
             matrix, self.config, self._shutdown,
             menu_requested=self._menu_requested.is_set,
-            can_restart=self._safe_to_restart,
         )
-
-    def _safe_to_restart(self) -> bool:
-        """True only when an auto-update service restart won't interrupt the user.
-
-        IDLE with no pending menu request means the user is just watching the
-        demo carousel; restarting then costs nothing. In MENU/IN_GAME a
-        restart would kill the session mid-interaction.
-        """
-        return self.mode is AppMode.IDLE and not self._menu_requested.is_set()
 
     def _default_menu(self) -> "MenuController":
         """Construct the default Phase-3 :class:`MenuSystem`.
@@ -829,6 +781,7 @@ class AppStateMachine:
                     self._shutdown.set()
                     break
 
+                set_busy(self.mode is not AppMode.IDLE)
                 if self.mode is AppMode.IDLE:
                     self._run_idle()
                 elif self.mode is AppMode.MENU:

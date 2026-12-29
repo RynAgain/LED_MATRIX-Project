@@ -1,31 +1,13 @@
 [Unit]
-Description=LED Matrix Auto-Updater Service
+Description=LED Matrix Updater
 Documentation=https://github.com/RynAgain/LED_MATRIX-Project
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=ryn
-Group=ryn
-WorkingDirectory=-/home/ryn/LED_MATRIX-Project
-ExecStart=/bin/bash -c 'R="/home/ryn/LED_MATRIX-Project"; [ -f "$$R/scripts/update.sh" ] || R="$$(/usr/local/bin/led-matrix-find)" || exit 1; cd "$$R" && exec /bin/bash "$$R/scripts/update.sh"'
+ExecStart=/bin/bash -c 'R="/home/ryn/LED_MATRIX-Project"; L=/usr/local/lib/led-matrix; [ -d "$$R" ] || R="$$(/usr/local/bin/led-matrix-find)" || exit 1; U="$$L/updater.py"; [ -f "$$U" ] || U="$$R/scripts/updater.py"; python3 "$$U" run "$$R" && exit 0; [ -f "$$L/updater.prev.py" ] && exec python3 "$$L/updater.prev.py" run "$$R"; exit 1'
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=led-matrix-updater
-
-# Prevent hanging forever if git or pip gets stuck
-TimeoutStartSec=600
-TimeoutStopSec=30
-
-# Environment for Python and git operations
-Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=/home/ryn/LED_MATRIX-Project
-Environment=HOME=/home/ryn
+# Every command inside has its own limit; this only catches the unforeseen.
+TimeoutStartSec=2h
 Environment=GIT_TERMINAL_PROMPT=0
-
-# Allow the update script to run sudo systemctl commands
-# (requires /etc/sudoers.d/led-matrix-updater from install.sh)
-
-[Install]
-WantedBy=multi-user.target

@@ -87,6 +87,7 @@ rm -f /etc/systemd/system/led-matrix.service
 rm -f /etc/systemd/system/led-matrix-updater.service
 rm -f /etc/systemd/system/led-matrix-updater.timer
 rm -f /usr/local/bin/led-matrix-find
+rm -rf /usr/local/lib/led-matrix /var/lib/led-matrix
 
 systemctl daemon-reload
 systemctl reset-failed 2>/dev/null || true
