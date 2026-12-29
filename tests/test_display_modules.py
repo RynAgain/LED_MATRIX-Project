@@ -427,3 +427,27 @@ class TestMainModule:
         for name, path in LAUNCHABLE_MODULES.items():
             mod = importlib.import_module(path)
             assert hasattr(mod, "run"), f"{name} ({path}) missing run()"
+
+
+class TestSp500Fetch:
+    @staticmethod
+    def _spark(*metas):
+        resp = MagicMock()
+        resp.json.return_value = {"spark": {"result": [
+            {"symbol": sym, "response": [{"meta": meta}]} for sym, meta in metas]}}
+        return resp
+
+    def test_reads_change_from_spark_in_batches_of_20(self):
+        from src.display import sp500_heatmap as m
+        resp = self._spark(("AAPL", {"regularMarketChangePercent": 1.5}),
+                           ("MSFT", {"regularMarketPrice": 99.0, "chartPreviousClose": 100.0}))
+        with patch.object(m.requests, "get", return_value=resp) as get, patch.object(m.time, "sleep"):
+            quotes = m._fetch_batch_quotes(["S%d" % i for i in range(41)])
+        assert get.call_count == 3
+        assert all(len(c.kwargs["params"]["symbols"].split(",")) <= 20 for c in get.call_args_list)
+        assert quotes == {"AAPL": 1.5, "MSFT": pytest.approx(-1.0)}
+
+    def test_failed_fetch_returns_nothing_instead_of_flat_zeros(self):
+        from src.display import sp500_heatmap as m
+        with patch.object(m.requests, "get", side_effect=Exception("401")), patch.object(m.time, "sleep"):
+            assert m._fetch_batch_quotes(["AAPL", "MSFT"]) == {}

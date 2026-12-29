@@ -65,39 +65,48 @@ SP500_SYMBOLS = [
 ]
 
 
-def _fetch_batch_quotes(symbols, batch_size=10):
-    """Fetch quotes for multiple symbols using Yahoo Finance.
-    
-    Returns dict of symbol -> change_pct
+SPARK_URL = "https://query1.finance.yahoo.com/v7/finance/spark"
+# Yahoo's v7 quote endpoint now answers 401 without a session crumb; spark still serves
+# the day's change and takes at most 20 symbols per request.
+SPARK_BATCH = 20
+
+
+def _fetch_batch_quotes(symbols, batch_size=SPARK_BATCH):
+    """Fetch today's percent change for each symbol from Yahoo Finance.
+
+    Returns dict of symbol -> change_pct, holding only the symbols that were fetched.
     """
     results = {}
     headers = {"User-Agent": "Mozilla/5.0"}
-    
+
     for i in range(0, len(symbols), batch_size):
         batch = symbols[i:i + batch_size]
-        syms_str = ",".join(batch)
-        
-        url = f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={syms_str}"
+        params = {"symbols": ",".join(batch), "range": "1d", "interval": "1d"}
         try:
-            resp = requests.get(url, timeout=15, headers=headers)
+            resp = requests.get(SPARK_URL, params=params, timeout=15, headers=headers)
             resp.raise_for_status()
-            data = resp.json()
-            
-            for quote in data.get("quoteResponse", {}).get("result", []):
-                sym = quote.get("symbol", "")
-                change_pct = quote.get("regularMarketChangePercent", 0)
-                results[sym] = change_pct
+            for item in (resp.json().get("spark") or {}).get("result") or []:
+                for chart in item.get("response") or []:
+                    change = _change_pct(chart.get("meta") or {})
+                    if change is not None:
+                        results[item.get("symbol", "")] = change
         except Exception as e:
-            logger.debug("Batch fetch failed for %s: %s", syms_str[:30], e)
-            # Fill with zeros for failed symbols
-            for sym in batch:
-                if sym not in results:
-                    results[sym] = 0
-        
+            logger.debug("Batch fetch failed for %s: %s", params["symbols"][:30], e)
+
         # Rate limit: small delay between batches
         time.sleep(0.2)
-    
+
     return results
+
+
+def _change_pct(meta):
+    change = meta.get("regularMarketChangePercent")
+    if change is not None:
+        return float(change)
+    price, prev = meta.get("regularMarketPrice"), meta.get("chartPreviousClose")
+    if price is None or not prev:
+        return None
+    return (price - prev) / prev * 100.0
 
 
 def _load_cache():
@@ -151,20 +160,20 @@ def _render_heatmap_grid(quotes, symbols):
     x, y = 0, 0
     row_height = 1
     
-    for i, sym in enumerate(symbols):
+    # Only symbols with a quote: delisted ones would show as flat tiles.
+    for i, sym in enumerate(s for s in symbols if s in quotes):
         if y >= HEIGHT:
             break
-        
-        change = quotes.get(sym, 0)
-        color = _change_to_color(change)
-        
-        # Top 10 get 3x3, next 40 get 2x2, rest get 1x1
+
+        color = _change_to_color(quotes[sym])
+
+        # Sized so ~340 quoted symbols fill the panel: one row of the top 10, then 40, then the rest.
         if i < 10:
-            size = 3
+            size = 6
         elif i < 50:
-            size = 2
+            size = 4
         else:
-            size = 1
+            size = 3
         
         # Check if block fits in current row
         if x + size > WIDTH:

@@ -76,7 +76,7 @@ One carousel slot plays a random scene from the holiday in progress, or the next
 | <img src="docs/screenshots/bitcoin_price.png" width="96"> | Bitcoin Price | Live BTC/USD from CoinDesk API |
 | <img src="docs/screenshots/weather.png" width="96"> | Weather | Current conditions and forecast |
 | <img src="docs/screenshots/stock_ticker.png" width="96"> | Stock Ticker | Scrolling stock prices |
-| | S&P 500 Heatmap | Color-coded sector performance (needs live quotes) |
+| <img src="docs/screenshots/sp500_heatmap.png" width="96"> | S&P 500 Heatmap | One tile per S&P 500 company, green up and red down for the day (live quotes) |
 | <img src="docs/screenshots/flight_radar.png" width="96"> | Flight Radar | Radar scope of real aircraft overhead on a street-map underlay |
 | <img src="docs/screenshots/rain_radar.png" width="96"> | Rain Radar | Animated precipitation radar over the local street map |
 | <img src="docs/screenshots/moon_tracker.png" width="96"> | Moon Tracker | Animated orrery: the Sun, planets and Moon at their relative speeds |
@@ -88,14 +88,14 @@ One carousel slot plays a random scene from the holiday in progress, or the next
 | <img src="docs/screenshots/qr_code.png" width="96"> | QR Code | Display QR codes for URLs |
 | <img src="docs/screenshots/github_stats.png" width="96"> | GitHub Stats | Repository statistics display |
 | | Album Art | Album cover slideshow from the iTunes Search API, cached for offline use |
-| | Slideshow | Cycle through custom images |
+| <img src="docs/screenshots/slideshow.png" width="96"> | Slideshow | Cycle through custom images from `config/images/` (shown with a sample image) |
 | <img src="docs/screenshots/logo_wholefoods.png" width="96"> | Logo Display | Custom logo rendering |
 | <img src="docs/screenshots/system_stats.png" width="96"> | System Stats | Live CPU, RAM, temperature bars with hostname/IP |
 
 ### Video
-| Feature | Description |
-|---------|-------------|
-| Video Player | Pre-cached video playlist playback at 15 FPS (direct MP4 URLs) |
+| | Feature | Description |
+|---|---------|-------------|
+| <img src="docs/screenshots/video_player.png" width="96"> | Video Player | Pre-cached video playlist playback at 15 FPS (direct MP4 URLs; shown with a sample clip) |
 
 ### System
 | Feature | Description |
