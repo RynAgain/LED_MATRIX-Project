@@ -826,6 +826,20 @@ class TestTrafficRealism:
                 ox, oy, _ = other.pose()
                 assert math.hypot(x - ox, y - oy) >= SPAWN_CLEAR
 
+    def test_new_cars_start_in_a_lane_for_their_next_turn(self, austin):
+        tr = Traffic(austin, seed=4, npc_count=0)
+        made = []
+        for _ in range(60):
+            npc = tr._spawn(20.0, 200.0, pending=made)
+            if npc:
+                made.append(npc)
+        cars = [n for n in made if not n.bus]
+        assert any(route_turn(n.edge, n.route) != TURN_THROUGH for n in cars)
+        for npc in cars:
+            need = npc._turn_lane()
+            assert need in (None, npc.lane) or need in npc.edge.bus
+            assert npc.lane in npc.edge.general_lanes() and npc.lane_pos == npc.lane
+
     def test_no_two_cars_share_a_lane_spot_downtown(self, austin):
         tr = Traffic(austin, seed=1)
         overlaps = set()

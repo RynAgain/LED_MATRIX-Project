@@ -635,6 +635,17 @@ class Traffic:
             else:
                 kind = Vehicle
             npc = kind(edge, s, lane, edge.speed * 0.6, (0, 0, 0), rng)
+            npc.route = self._random_continuation(edge, 3)
+            if kind is not Bus:
+                # Placed close to a turn, a car cannot reach the turn lane in time.
+                need = npc._turn_lane()
+                if need is None:
+                    need = npc._ahead_lane()
+                if need is not None:
+                    # A kerb bus lane is entered only for the turn itself, like moving cars do.
+                    need = min(edge.general_lanes(), key=lambda k: abs(k - need))
+                    lane = npc.lane = need
+                    npc.lane_pos = float(need)
             x, y, _ = npc.pose()
             dist = math.hypot(x - ex, y - ey)
             if not rmin <= dist <= rmax:
@@ -656,7 +667,6 @@ class Traffic:
             else:
                 npc.color = rng.choice([(200, 40, 40), (40, 90, 200), (220, 220, 220), (60, 60, 70),
                                         (200, 160, 40), (90, 160, 90), (150, 150, 160)])
-            npc.route = self._random_continuation(edge, 3)
             return npc
         return None
 
