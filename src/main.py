@@ -22,6 +22,11 @@ import time
 import signal
 import threading
 
+if __name__ == "__main__":
+    # Other modules import this file as src.main. Without this they get a second copy
+    # whose frame heartbeat never moves, and every game is stopped after 60 seconds.
+    sys.modules["src.main"] = sys.modules["__main__"]
+
 from src.display._shared import request_stop, should_stop
 
 logger = logging.getLogger(__name__)
