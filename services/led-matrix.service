@@ -10,9 +10,9 @@ NotifyAccess=main
 # Must run as root for GPIO/hardware access (rpi-rgb-led-matrix requirement)
 User=root
 Group=root
-WorkingDirectory=/home/ryn/LED_MATRIX-Project
+WorkingDirectory=-/home/ryn/LED_MATRIX-Project
 ExecStartPre=/bin/sleep 2
-ExecStart=/bin/bash /home/ryn/LED_MATRIX-Project/scripts/start.sh
+ExecStart=/bin/bash -c 'R="/home/ryn/LED_MATRIX-Project"; [ -f "$$R/scripts/start.sh" ] || R="$$(/usr/local/bin/led-matrix-find)" || exit 1; cd "$$R" && exec /bin/bash "$$R/scripts/start.sh"'
 Restart=always
 RestartSec=10
 WatchdogSec=90

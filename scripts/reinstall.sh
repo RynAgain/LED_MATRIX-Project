@@ -76,6 +76,7 @@ log_info "Step 2/5: Removing old systemd unit files..."
 rm -f /etc/systemd/system/led-matrix.service
 rm -f /etc/systemd/system/led-matrix-updater.service
 rm -f /etc/systemd/system/led-matrix-updater.timer
+rm -f /usr/local/bin/led-matrix-find
 systemctl daemon-reload
 log_info "Systemd units removed"
 

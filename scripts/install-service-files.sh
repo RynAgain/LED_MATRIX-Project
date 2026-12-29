@@ -19,6 +19,8 @@ if [ ! -d "$SERVICES_DIR" ]; then
     exit 1
 fi
 
+install -m 755 "$PROJECT_ROOT/scripts/led-matrix-find.sh" /usr/local/bin/led-matrix-find
+
 for SVC_FILE in $ALLOWED_FILES; do
     SRC="$SERVICES_DIR/$SVC_FILE"
     DST="/etc/systemd/system/$SVC_FILE"

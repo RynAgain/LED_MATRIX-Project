@@ -171,8 +171,12 @@ if [ "$SERVICES_CHANGED" = true ]; then
     ACTUAL_USER="${SUDO_USER:-$(whoami)}"
     ACTUAL_HOME=$(getent passwd "$ACTUAL_USER" | cut -d: -f6)
 
-    sudo "$PROJECT_ROOT/scripts/install-service-files.sh" "$PROJECT_ROOT" "$ACTUAL_USER" "$ACTUAL_HOME"
-    log "Service files installed via wrapper script"
+    # Must not abort the update: the display still has to restart on the new code.
+    if sudo -n "$PROJECT_ROOT/scripts/install-service-files.sh" "$PROJECT_ROOT" "$ACTUAL_USER" "$ACTUAL_HOME"; then
+        log "Service files installed via wrapper script"
+    else
+        log "WARNING: could not re-install service files; keeping the current ones"
+    fi
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────

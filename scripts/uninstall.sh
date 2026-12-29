@@ -86,6 +86,7 @@ systemctl disable led-matrix-updater.service 2>/dev/null || true
 rm -f /etc/systemd/system/led-matrix.service
 rm -f /etc/systemd/system/led-matrix-updater.service
 rm -f /etc/systemd/system/led-matrix-updater.timer
+rm -f /usr/local/bin/led-matrix-find
 
 systemctl daemon-reload
 systemctl reset-failed 2>/dev/null || true

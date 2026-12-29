@@ -290,6 +290,8 @@ log_info "Logs directory ready"
 STEP=$((STEP + 1))
 log_info "Step $STEP/$TOTAL_STEPS: Installing systemd services..."
 
+install -m 755 "$PROJECT_ROOT/scripts/led-matrix-find.sh" /usr/local/bin/led-matrix-find
+
 # Display service (runs as root for GPIO/hardware access)
 # The root-run service uses git in this user-owned repo (menu UPDATE,
 # git-describe versioning); register it as a system-level safe.directory
