@@ -13,16 +13,25 @@ import threading
 import time
 
 _stop_event = threading.Event()
+_stop_reason = [None]
 
 
-def request_stop():
+def request_stop(reason=None):
     """Signal the current feature to stop ASAP."""
+    if not _stop_event.is_set():
+        _stop_reason[0] = reason
     _stop_event.set()
 
 
 def clear_stop():
     """Clear the stop flag before starting a new feature."""
     _stop_event.clear()
+    _stop_reason[0] = None
+
+
+def stop_reason():
+    """Why the current stop was requested, when it is set and the caller said."""
+    return _stop_reason[0] if _stop_event.is_set() else None
 
 
 def should_stop():

@@ -589,7 +589,7 @@ class AppStateMachine:
                         logger.info("%s pressed during %s -> requesting MENU",
                                     ev.button.value, self.mode.value)
                         self._menu_requested.set()
-                        request_stop()
+                        request_stop("%s pressed -> menu" % ev.button.value)
                         break
             else:
                 # Still check for window-close even when not polling events,

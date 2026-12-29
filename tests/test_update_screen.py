@@ -130,3 +130,21 @@ class TestRunForceUpdateSelfHeal:
              patch.object(update_screen.subprocess, "run") as run:
             run_force_update(matrix)
         run.assert_not_called()
+
+
+class TestLocalFilesSurviveReset:
+    def test_calibration_deleted_by_the_reset_is_put_back(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.mkdir()
+        (cfg / "controller.json").write_text('{"invert_y": true}')
+        kept = update_screen._read_local_files(str(tmp_path))
+        (cfg / "controller.json").unlink()
+        update_screen._restore_local_files(str(tmp_path), kept)
+        assert (cfg / "controller.json").read_text() == '{"invert_y": true}'
+
+    def test_nothing_is_created_when_there_was_no_local_file(self, tmp_path):
+        (tmp_path / "config").mkdir()
+        kept = update_screen._read_local_files(str(tmp_path))
+        update_screen._restore_local_files(str(tmp_path), kept)
+        assert kept == {}
+        assert not (tmp_path / "config" / "controller.json").exists()

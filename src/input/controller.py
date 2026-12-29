@@ -64,6 +64,7 @@ logger = logging.getLogger(__name__)
 # Path to the per-device override written by the calibration CLI.
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CONTROLLER_CONFIG_PATH = os.path.join(_PROJECT_ROOT, "config", "controller.json")
+CONTROLLER_EXAMPLE_PATH = CONTROLLER_CONFIG_PATH + ".example"
 
 # Seconds to hold START (with no Select pressed) before the hold-to-quit
 # fallback fires. Clones often lack a real Select button (spec §9 risk 5).
@@ -214,6 +215,10 @@ def load_mapping(path: str = CONTROLLER_CONFIG_PATH) -> ButtonMapping:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
+        # controller.json is untracked (per-device calibration); ship the example instead.
+        if path == CONTROLLER_CONFIG_PATH and os.path.exists(CONTROLLER_EXAMPLE_PATH):
+            logger.info("No controller override at %s; using %s", path, CONTROLLER_EXAMPLE_PATH)
+            return load_mapping(CONTROLLER_EXAMPLE_PATH)
         logger.info("No controller override at %s; using default mapping", path)
         return default_mapping()
     except (json.JSONDecodeError, OSError) as e:

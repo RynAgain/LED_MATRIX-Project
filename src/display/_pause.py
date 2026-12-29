@@ -25,7 +25,7 @@ SELECTED_BG = (30, 70, 140)
 SELECTED_TEXT = (255, 255, 255)
 
 _restart = threading.Event()
-_state = {"latched": False, "paused_total": 0.0}
+_state = {"latched": False, "paused_total": 0.0, "exit_reason": None}
 
 
 class FrameMemo:
@@ -71,16 +71,27 @@ def _quitting(controller):
     from src.input.controller import START_HOLD_QUIT_SECONDS, Button
 
     if _pressed(controller, Button.START) and _pressed(controller, Button.SELECT):
-        return True
+        return _exit("START+SELECT")
     try:
         if controller.start_hold_seconds() >= START_HOLD_QUIT_SECONDS:
-            return True
+            return _exit("START held %.1fs" % START_HOLD_QUIT_SECONDS)
     except Exception:  # noqa: BLE001
         pass
     try:
-        return controller.is_quitting() is True
+        return controller.is_quitting() is True and _exit("window closed")
     except Exception:  # noqa: BLE001
         return False
+
+
+def _exit(reason):
+    _state["exit_reason"] = reason
+    return True
+
+
+def take_exit_reason():
+    """Why the last game_should_exit() said to quit, once, or None."""
+    reason, _state["exit_reason"] = _state["exit_reason"], None
+    return reason
 
 
 def game_should_exit(matrix, controller):
@@ -88,7 +99,7 @@ def game_should_exit(matrix, controller):
     from src.input.controller import Button
 
     if should_stop():
-        return True
+        return _exit("stop requested")
     start = _pressed(controller, Button.START)
     if _state["latched"]:
         if start:
@@ -106,7 +117,7 @@ def game_should_exit(matrix, controller):
         _state["latched"] = True
     if choice == "RESTART":
         request_restart()
-    return choice != "RESUME"
+    return choice != "RESUME" and _exit("pause menu " + choice)
 
 
 def _pause_loop(matrix, controller):

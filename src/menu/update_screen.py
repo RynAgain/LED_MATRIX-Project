@@ -153,11 +153,13 @@ def run_force_update(matrix) -> None:
         else:
             # Hard reset to remote (guaranteed to sync regardless of local state)
             _show_message(matrix, "UPDATING...", TEXT_COLOR)
+            kept = _read_local_files(work_dir)
             reset_result = subprocess.run(
                 ["git", "reset", "--hard", f"origin/{_branch}"],
                 cwd=work_dir,
                 capture_output=True, text=True, timeout=15
             )
+            _restore_local_files(work_dir, kept)
             if reset_result.returncode == 0:
                 _show_message(matrix, "UPDATED!", OK_COLOR)
                 pull_ok = True
@@ -201,6 +203,39 @@ def run_force_update(matrix) -> None:
     time.sleep(5.0)
 
 
+# Per-device files the reset must not delete or overwrite (e.g. while an update
+# untracks them).
+LOCAL_FILES = (os.path.join("config", "controller.json"),)
+
+
+def _read_local_files(work_dir) -> dict:
+    kept = {}
+    for rel in LOCAL_FILES:
+        try:
+            with open(os.path.join(work_dir, rel), "rb") as f:
+                kept[rel] = f.read()
+        except OSError:
+            pass
+    return kept
+
+
+def _restore_local_files(work_dir, kept) -> None:
+    for rel, data in kept.items():
+        path = os.path.join(work_dir, rel)
+        try:
+            with open(path, "rb") as f:
+                if f.read() == data:
+                    continue
+        except OSError:
+            pass
+        try:
+            with open(path, "wb") as f:
+                f.write(data)
+            logger.info("Kept local %s across the update", rel)
+        except OSError as e:
+            logger.error("Could not restore %s: %s", rel, e)
+
+
 def _try_hard_reset(matrix, work_dir) -> bool:
     """Fallback: git fetch + git reset --hard origin/main.
 
@@ -216,11 +251,13 @@ def _try_hard_reset(matrix, work_dir) -> bool:
             capture_output=True, text=True, timeout=30
         )
         # Hard reset
+        kept = _read_local_files(work_dir)
         result = subprocess.run(
             ["git", "reset", "--hard", f"origin/{_branch}"],
             cwd=work_dir,
             capture_output=True, text=True, timeout=15
         )
+        _restore_local_files(work_dir, kept)
         if result.returncode == 0:
             _show_message(matrix, "RESET OK!", OK_COLOR)
             logger.info("Hard reset succeeded")

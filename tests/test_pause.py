@@ -60,10 +60,12 @@ def _reset(monkeypatch):
     _shared.clear_stop()
     _pause._state["latched"] = False
     _pause.take_restart()
+    _pause.take_exit_reason()
     yield
     _shared.clear_stop()
     _pause._state["latched"] = False
     _pause.take_restart()
+    _pause.take_exit_reason()
 
 
 class TestGameShouldExit:
@@ -101,6 +103,23 @@ class TestGameShouldExit:
         pad = Pad(script=[[_r(Button.START)], [_p(Button.UP)], [_p(Button.A)]], held={Button.START})
         assert _pause.game_should_exit(Screen(), pad) is True
         assert not _pause.take_restart()
+
+    def test_exit_reason_names_how_the_game_was_left(self):
+        assert _pause.game_should_exit(Screen(), Pad(held={Button.START, Button.SELECT}))
+        assert _pause.take_exit_reason() == "START+SELECT"
+        assert _pause.take_exit_reason() is None
+        assert _pause.game_should_exit(Screen(), Pad(held={Button.START}, start_hold=2.0))
+        assert _pause.take_exit_reason().startswith("START held")
+        pad = Pad(script=[[_r(Button.START)], [_p(Button.UP)], [_p(Button.A)]], held={Button.START})
+        assert _pause.game_should_exit(Screen(), pad)
+        assert _pause.take_exit_reason() == "pause menu QUIT"
+        _shared.request_stop("A pressed -> menu")
+        _shared.request_stop("later")
+        assert _pause.game_should_exit(Screen(), Pad())
+        assert _pause.take_exit_reason() == "stop requested"
+        assert _shared.stop_reason() == "A pressed -> menu"
+        _shared.clear_stop()
+        assert _shared.stop_reason() is None
 
     def test_still_held_start_after_resume_does_not_repause(self):
         pad = Pad(script=[[_r(Button.START)], [_p(Button.START)]], held={Button.START})

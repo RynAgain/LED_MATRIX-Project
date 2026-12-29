@@ -535,3 +535,28 @@ class TestMisc:
         ctrl.close()
         assert joy.quit_called is True
         assert ctrl.is_connected() is False
+
+
+class TestShippedControllerMapping:
+    def test_missing_local_file_uses_the_shipped_example(self, tmp_path, monkeypatch):
+        import src.input.controller as ctl
+        example = tmp_path / "controller.json.example"
+        example.write_text(json.dumps({"buttons": {"2": "A", "3": "B"}, "invert_y": True}), encoding="utf-8")
+        local = str(tmp_path / "controller.json")
+        monkeypatch.setattr(ctl, "CONTROLLER_CONFIG_PATH", local)
+        monkeypatch.setattr(ctl, "CONTROLLER_EXAMPLE_PATH", str(example))
+        m = ctl.load_mapping(local)
+        assert m.buttons == {2: Button.A, 3: Button.B}
+        assert m.invert_y is True
+
+    def test_local_calibration_is_not_tracked(self):
+        import subprocess
+        from src.input.controller import CONTROLLER_CONFIG_PATH
+        root = os.path.dirname(os.path.dirname(CONTROLLER_CONFIG_PATH))
+        rel = os.path.relpath(CONTROLLER_CONFIG_PATH, root)
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rel], cwd=root, capture_output=True)
+        if tracked.returncode == 128 and b"not a git repository" in tracked.stderr:
+            pytest.skip("not a git checkout")
+        assert tracked.returncode != 0
+        assert subprocess.run(["git", "check-ignore", "-q", rel], cwd=root).returncode == 0
+        assert os.path.exists(CONTROLLER_CONFIG_PATH + ".example")

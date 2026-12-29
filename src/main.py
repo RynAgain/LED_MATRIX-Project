@@ -113,7 +113,7 @@ def _run_feature_with_watchdog(feature_callable, duration, feature_name):
 
     if thread.is_alive():
         logger.warning("Watchdog: %s hung (%s), forcing stop", feature_name, hung_reason)
-        request_stop()
+        request_stop("watchdog: " + hung_reason)
         # Give it 5 more seconds after stop request, still pumping events.
         kill_deadline = time.time() + 5
         while thread.is_alive() and time.time() < kill_deadline:
@@ -557,32 +557,55 @@ def run_feature(feature_name, matrix, duration, controller=None):
             logger.warning("Feature '%s' has no run() or main() function, skipping", feature_name)
             return False
 
+        crash = []
+
+        def guarded():
+            try:
+                feature_callable()
+            except Exception as exc:  # noqa: BLE001 - runs on the feature thread; report, don't kill it silently
+                crash.append(exc)
+                logger.error("Feature '%s' crashed: %s", feature_name, exc, exc_info=True)
+
         # Use watchdog timer to kill hung features (timeout = 2x duration, min 60s)
-        completed = _run_feature_with_watchdog(feature_callable, duration, feature_name)
-        if completed:
-            logger.info("Feature '%s' completed", feature_name)
+        started = time.monotonic()
+        completed = _run_feature_with_watchdog(guarded, duration, feature_name) and not crash
+        logger.info("Feature '%s' ended after %.1fs: %s", feature_name,
+                    time.monotonic() - started, _end_reason(crash))
+        if crash:
+            _record_feature_error(feature_name, crash[0])
         return completed
     except KeyboardInterrupt:
         raise
     except Exception as e:
         logger.error("Feature '%s' crashed: %s", feature_name, e, exc_info=True)
-        # Track last error for diagnostics
-        try:
-            error_path = os.path.join(PROJECT_ROOT, "logs", "feature_error.json")
-            with open(error_path, "w") as ef:
-                json.dump({
-                    "feature": feature_name,
-                    "error": str(e),
-                    "time": time.time()
-                }, ef)
-        except Exception:
-            pass
+        _record_feature_error(feature_name, e)
         # Clear the matrix on crash
         try:
             matrix.Clear()
         except Exception:
             pass
         return False
+
+
+def _end_reason(crash):
+    """Why a feature's run() ended, for the log line that follows every feature."""
+    from src.display._pause import take_exit_reason
+    from src.display._shared import stop_reason
+
+    game = take_exit_reason()
+    if crash:
+        return "crashed (%s: %s)" % (type(crash[0]).__name__, crash[0])
+    return game or stop_reason() or "returned (finished, game over or timed out)"
+
+
+def _record_feature_error(feature_name, error):
+    """Track the last error for diagnostics."""
+    try:
+        error_path = os.path.join(PROJECT_ROOT, "logs", "feature_error.json")
+        with open(error_path, "w") as ef:
+            json.dump({"feature": feature_name, "error": str(error), "time": time.time()}, ef)
+    except Exception:
+        pass
 
 
 def _check_schedule():

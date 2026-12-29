@@ -28,13 +28,21 @@ if [ ! -f "$VENV_PYTHON" ]; then
 fi
 
 # --- Check / install dependencies ---
-# Quick check: try importing Pillow (a key always-present dependency). If it
-# fails, install everything from requirements.txt.
-if ! "$VENV_PYTHON" -c "import PIL" 2>/dev/null; then
-    log "Dependencies missing -- installing from requirements.txt..."
-    "$VENV_PYTHON" -m pip install --quiet --upgrade pip
-    "$VENV_PYTHON" -m pip install --quiet -r "$PROJECT_ROOT/requirements.txt"
-    log "Dependencies installed"
+# Reinstall whenever requirements.txt differs from the last successful install
+# (a code update can add a package; checking one import misses it), or when
+# Pillow is missing.
+REQ_FILE="$PROJECT_ROOT/requirements.txt"
+REQ_STAMP="$VENV_PATH/.requirements.sha256"
+REQ_HASH="$(sha256sum "$REQ_FILE" | cut -d' ' -f1)"
+if [ "$(cat "$REQ_STAMP" 2>/dev/null)" != "$REQ_HASH" ] || ! "$VENV_PYTHON" -c "import PIL" 2>/dev/null; then
+    log "requirements.txt changed or dependencies missing -- installing..."
+    "$VENV_PYTHON" -m pip install --quiet --upgrade pip || log "WARNING: pip self-upgrade failed"
+    if "$VENV_PYTHON" -m pip install --quiet -r "$REQ_FILE"; then
+        echo "$REQ_HASH" > "$REQ_STAMP"
+        log "Dependencies installed"
+    else
+        log "WARNING: pip install failed; starting anyway, will retry next start"
+    fi
 else
     log "Dependencies OK"
 fi
