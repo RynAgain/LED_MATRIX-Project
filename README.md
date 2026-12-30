@@ -48,7 +48,7 @@ Screenshots are real 64x64 frames from each mode, rendered headless on the simul
 | <img src="docs/screenshots/maze_3d.png" width="96"> | Maze 3D | First-person 3D maze |
 | <img src="docs/screenshots/terrain_ball.png" width="96"> | Terrain Ball | Ball rolling on procedural terrain |
 | <img src="docs/screenshots/fractal.png" width="96"> | Fractal | Mandelbrot dive and other fractal scenes joined by crossfades |
-| <img src="docs/screenshots/fish_tank.png" width="96"> | Fish Tank | Aquarium with swimming fish, rising bubbles and swaying plants |
+| <img src="docs/screenshots/fish_tank.png" width="96"> | Fish Tank | Reef aquarium that follows the time of day: feeding, a passing shark or turtle, jellyfish glowing at night |
 | <img src="docs/screenshots/dvd_logo.png" width="96"> | DVD Logo | The bouncing screensaver logo; changes colour on every bounce |
 | <img src="docs/screenshots/rubiks_cube.png" width="96"> | Rubik's Cube | A cube scrambled, then really solved layer by layer, with the move ticker |
 | <img src="docs/screenshots/ring_world.png" width="96"> | Ring World | A flight to Niven's Ringworld: the ring from outside, then the arch from its surface |
