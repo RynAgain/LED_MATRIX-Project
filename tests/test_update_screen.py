@@ -148,3 +148,12 @@ class TestLocalFilesSurviveReset:
         update_screen._restore_local_files(str(tmp_path), kept)
         assert kept == {}
         assert not (tmp_path / "config" / "controller.json").exists()
+
+    def test_wifi_settings_deleted_by_the_reset_are_put_back(self, tmp_path):
+        cfg = tmp_path / "config"
+        cfg.mkdir()
+        (cfg / "wifi.json").write_text('{"networks": [{"ssid": "home"}]}')
+        kept = update_screen._read_local_files(str(tmp_path))
+        (cfg / "wifi.json").unlink()
+        update_screen._restore_local_files(str(tmp_path), kept)
+        assert (cfg / "wifi.json").read_text() == '{"networks": [{"ssid": "home"}]}'

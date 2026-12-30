@@ -205,7 +205,8 @@ Settings are saved to `config/config.json` under `matrix_hardware`.
 
 ### 3. Configure WiFi
 
-Edit `config/wifi.json`:
+`config/wifi.json` holds your network details. It stays on the device: git ignores it and
+updates leave it alone. The installer creates it from `config/wifi.json.example`; edit it:
 
 ```json
 {

@@ -205,7 +205,7 @@ def run_force_update(matrix) -> None:
 
 # Per-device files the reset must not delete or overwrite (e.g. while an update
 # untracks them).
-LOCAL_FILES = (os.path.join("config", "controller.json"),)
+LOCAL_FILES = (os.path.join("config", "controller.json"), os.path.join("config", "wifi.json"))
 
 
 def _read_local_files(work_dir) -> dict:
