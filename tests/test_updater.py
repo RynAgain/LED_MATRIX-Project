@@ -341,6 +341,43 @@ def test_version_from_before_this_updater_cannot_bring_the_old_one_back(pi):
     assert (pi.up.UNITS / pi.up.UPDATER).read_text() == unit
 
 
+@pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize("version, shown", [("GOOD new", "UPDATED!"), ("BAD", "KEPT OLD")])
+def test_first_switch_from_the_old_updater(pi, damaged, version, shown):
+    """Run once from a fresh clone, after GitHub's history was rewritten."""
+    script = (ROOT / "scripts/updater.py").read_text()
+    (pi.origin / "scripts/updater.py").unlink()
+    pi.push("GOOD old", {"requirements.txt": "a\n"})
+    pi.git("pull", "-q", where=pi.repo)
+    pi.boot()
+    (pi.repo / "config/config.json").write_text(
+        json.dumps({"brightness": 30, "speed": 1, "github_branch": "next"}))
+    pi.up.SUDOERS.write_text("old rights")
+    pi.git("checkout", "-q", "--orphan", "rewritten")
+    (pi.origin / "config/wifi.json").unlink()
+    pi.push("GOOD old")
+    pi.git("branch", "-M", "rewritten", "main")
+    pi.git("checkout", "-q", "-b", "next")
+    new = pi.push(version, {"scripts/updater.py": script})
+    if damaged:
+        for path in (pi.repo / ".git/objects").rglob("*"):
+            if path.is_file():
+                path.chmod(0o644)
+                path.write_bytes(b"")
+
+    assert pi.update() == shown
+    assert pi.config("wifi.json") == WIFI
+    assert pi.config("controller.json") == {"invert": True}
+    assert pi.config("config.json")["brightness"] == 30
+    works = version != "BAD"
+    assert pi.showing == ("GOOD new" if works else "GOOD old")
+    assert (pi.head() == new) == works
+    assert (pi.up.LIB / "updater.py").exists() == works
+    assert pi.up.SUDOERS.exists() != works
+    if works:
+        assert pi.update() == "UP TO DATE"
+
+
 def test_updater_that_cannot_start_is_not_installed(pi):
     pi.update()
     pi.push("GOOD 2", {"scripts/updater.py": "syntax error("})

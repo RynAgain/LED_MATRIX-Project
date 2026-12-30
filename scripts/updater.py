@@ -43,6 +43,8 @@ START_LIMIT = 240        # longest wait for that, including a slow boot
 FRAME_LIMIT = 90         # matches WatchdogSec in led-matrix.service
 KEEP_GOOD = 3
 MAX_INSTALL_TRIES = 3
+# Without this git leaves new data in memory, and a power cut corrupts the repo.
+FSYNC = ("-c", "core.fsync=all")
 IMPORTS = "import PIL, numpy, psutil, pygame, qrcode, requests"
 
 
@@ -173,7 +175,7 @@ class Updater:
             write_file(config, b"[safe]\n\tdirectory = *\n")
         env = dict(os.environ, HOME=str(config.parent), GIT_TERMINAL_PROMPT="0")
         env.pop("GIT_CONFIG_GLOBAL", None)
-        return run(["git", "-c", "core.hooksPath=/dev/null", "-c", "gc.autoDetach=false"]
+        return run(["git", *FSYNC, "-c", "core.hooksPath=/dev/null", "-c", "gc.autoDetach=false"]
                    + list(args), timeout, cwd=str(self.repo), env=env)
 
     def commit(self, ref):
@@ -224,10 +226,11 @@ class Updater:
         old = self.head()
         fresh = self.repo / ".git.fresh"
         shutil.rmtree(str(fresh), ignore_errors=True)
-        result = run(["git", "clone", "--no-checkout", url, fresh], 1200, cwd="/")
+        result = run(["git", *FSYNC, "clone", "--no-checkout", url, fresh], 1200, cwd="/")
         if result.returncode != 0:
             self.log("Download failed: " + text(result.stderr)[-300:])
             return None
+        os.sync()
         broken = self.repo / ".git.broken"
         shutil.rmtree(str(broken), ignore_errors=True)
         os.replace(str(self.repo / ".git"), str(broken))
@@ -238,6 +241,14 @@ class Updater:
         old = old or next(iter(self.state["good"]), None)
         if old and self.commit(old):
             self.git("reset", "-q", "--mixed", old)
+        elif target:
+            # The running version is not on GitHub, so its files on disk are the only
+            # copy. Commit them, or a bad update would have nothing to go back to.
+            self.git("reset", "-q", "--mixed", target)
+            self.git("add", "-u", "--", ".", ":!config")
+            if self.git("diff", "--cached", "--quiet").returncode:
+                self.git("-c", "user.name=updater", "-c", "user.email=updater@localhost",
+                         "commit", "-q", "-m", "Running version when git was repaired")
         return target
 
     # ----- the display --------------------------------------------------------
@@ -505,8 +516,9 @@ class Updater:
         shutil.rmtree(str(self.venv_prev), ignore_errors=True)
         self.install_files(commit)
         # Only the old updater, which ran as the login user, needed these rights.
-        with contextlib.suppress(OSError):
-            SUDOERS.unlink()
+        if self.blob(commit, "scripts/updater.py"):
+            with contextlib.suppress(OSError):
+                SUDOERS.unlink()
 
     def recover(self):
         """Settle a change that a power cut or a crash interrupted."""
