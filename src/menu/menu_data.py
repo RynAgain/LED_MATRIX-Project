@@ -22,7 +22,7 @@ Menu hierarchy (§4.2)::
       ├── Lock Demo  -> Lock submenu (pin one demo for a chosen time)
       ├── Carousel   -> Carousel config screen (toggle demos on/off)
       ├── Settings   -> Settings submenu (General, Controls, Update)
-      └── About      -> version + controller status
+      └── About      -> version + Wi-Fi and controller status
 
     Lock Demo submenu
       ├── Fire       -> duration menu (5 MIN ... 8 HOURS) -> launch_locked

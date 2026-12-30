@@ -21,6 +21,7 @@ Covered:
 
 import json
 import os
+import threading
 
 import pytest
 
@@ -32,7 +33,7 @@ from src.app_state import MenuResultKind, PLAYABLE_GAMES
 from src.display import _shared
 from src.feature_registry import LAUNCHABLE_MODULES
 from src.input import Button, EventType, InputEvent
-from src.menu import MenuSystem
+from src.menu import MenuSystem, menu_system
 from src.menu.carousel_screen import CarouselScreen
 from src.menu.menu_data import (
     MENU_DEMOS,
@@ -940,6 +941,26 @@ class TestAboutScreen:
         assert result.kind is MenuResultKind.RESUME
         # About screen rendered at least one frame.
         assert len(matrix.images) >= 3
+
+    def test_wifi_and_controller_are_shown_separately(self, config):
+        menu = _make_menu(config)
+        frames = {(pad, wifi): menu._render_about(pad, wifi).tobytes()
+                  for pad in (True, False) for wifi in (True, False, None)}
+        assert len(set(frames.values())) == 6
+
+    def test_wifi_status_is_checked_in_the_background(self, monkeypatch):
+        answer = threading.Event()
+
+        def is_connected(self):
+            answer.wait(5)
+            return True
+
+        monkeypatch.setattr(menu_system.WiFiManager, "is_connected", is_connected)
+        wifi = menu_system._WifiStatus()
+        assert wifi.connected is None
+        answer.set()
+        wifi._thread.join(5)
+        assert wifi.connected is True
 
 
 # ---------------------------------------------------------------------------

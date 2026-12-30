@@ -47,6 +47,7 @@ inline is the cleaner UX).
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import List, Optional
 
@@ -70,6 +71,7 @@ from src.menu.controller_screen import ControllerScreen
 from src.menu.settings_screen import DEFAULT_CONFIG_PATH, SettingsScreen
 from src.menu.update_screen import run_force_update
 from src.version import get_version
+from src.wifi import WiFiManager
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +116,38 @@ GRID_RING = (90, 170, 255)
 ABOUT_TITLE_COLOR = (120, 200, 255)
 ABOUT_TEXT_COLOR = (180, 180, 190)
 ABOUT_DIM_COLOR = (100, 100, 110)
+ABOUT_STATUS = {
+    True: ("CONNECTED", (80, 200, 80)),
+    False: ("OFF", (200, 80, 80)),
+    None: ("CHECKING", ABOUT_TEXT_COLOR),
+}
+WIFI_POLL_SECONDS = 5.0
+
+
+class _WifiStatus:
+    """Whether Wi-Fi is connected; None until the first answer.
+
+    Asks in the background, because nmcli can take seconds and the screen must
+    keep reacting to buttons.
+    """
+
+    def __init__(self):
+        self._wifi = WiFiManager()
+        self._value = None
+        self._thread = None
+        self._next = 0.0
+
+    @property
+    def connected(self):
+        now = time.monotonic()
+        if now >= self._next and not (self._thread and self._thread.is_alive()):
+            self._next = now + WIFI_POLL_SECONDS
+            self._thread = threading.Thread(target=self._check, daemon=True)
+            self._thread.start()
+        return self._value
+
+    def _check(self):
+        self._value = self._wifi.is_connected()
 
 
 class MenuSystem:
@@ -471,44 +505,15 @@ class MenuSystem:
     def _open_about(self, matrix, controller) -> None:
         """Run the inline About screen showing project info.
 
-        Displays: LED MATRIX title, version hash, controller status.
+        Displays: LED MATRIX title, version hash, Wi-Fi and controller status.
         Press B to return to the menu.
         """
+        wifi = _WifiStatus()
         while True:
             if should_stop():
                 return
 
-            # Render the about screen.
-            img = Image.new("RGB", (SIZE, SIZE), BG_COLOR)
-            draw = ImageDraw.Draw(img)
-
-            # Title: "LED MATRIX" centered.
-            title = "LED MATRIX"
-            tw = _fonts._text_width(title, scale=1)
-            _fonts._draw_text(draw, title, max(0, (SIZE - tw) // 2), 8,
-                              ABOUT_TITLE_COLOR)
-
-            # Version line.
-            ver_line = f"v: {self._version}"
-            vw = _fonts._text_width(ver_line, scale=1)
-            _fonts._draw_text(draw, ver_line, max(0, (SIZE - vw) // 2), 22,
-                              ABOUT_TEXT_COLOR)
-
-            # Controller status.
-            connected = controller.is_connected() if hasattr(controller, 'is_connected') else False
-            ctrl_text = "CONNECTED" if connected else "NO CTRL"
-            cw = _fonts._text_width(ctrl_text, scale=1)
-            ctrl_color = (80, 200, 80) if connected else (200, 80, 80)
-            _fonts._draw_text(draw, ctrl_text, max(0, (SIZE - cw) // 2), 36,
-                              ctrl_color)
-
-            # "B: BACK" hint.
-            hint = "B: BACK"
-            hw = _fonts._text_width(hint, scale=1)
-            _fonts._draw_text(draw, hint, max(0, (SIZE - hw) // 2), 52,
-                              ABOUT_DIM_COLOR)
-
-            matrix.SetImage(img)
+            matrix.SetImage(self._render_about(controller.is_connected(), wifi.connected))
 
             # Poll for B to exit.
             for event in controller.poll_events():
@@ -519,6 +524,28 @@ class MenuSystem:
 
             if self._frame_dt:
                 time.sleep(self._frame_dt)
+
+    def _render_about(self, pad_connected, wifi_connected) -> Image.Image:
+        img = Image.new("RGB", (SIZE, SIZE), BG_COLOR)
+        draw = ImageDraw.Draw(img)
+
+        def line(text, y, color):
+            x = max(0, (SIZE - _fonts._text_width(text, scale=1)) // 2)
+            _fonts._draw_text(draw, text, x, y, color)
+
+        def tiny(text, y, color):
+            x = max(0, (SIZE - _fonts._tiny_width(text)) // 2)
+            _fonts._draw_tiny(img, text, x, y, color)
+
+        line("LED MATRIX", 2, ABOUT_TITLE_COLOR)
+        line(f"v: {self._version}", 12, ABOUT_TEXT_COLOR)
+        for label, connected, y in (("WIFI", wifi_connected, 23),
+                                    ("CONTROLLER", pad_connected, 40)):
+            tiny(label, y, ABOUT_TEXT_COLOR)
+            text, color = ABOUT_STATUS[connected]
+            line(text, y + 7, color)
+        tiny("B: BACK", 58, ABOUT_DIM_COLOR)
+        return img
 
     # ----- rendering (§4.3) ---------------------------------------------------
     def _animating(self) -> bool:
